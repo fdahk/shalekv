@@ -42,11 +42,35 @@ flowchart TD
     ENG --> BENCH
 ```
 
+## 目录结构
+
+代码按 [`docs/规划/01-项目定位与总体架构.md`](docs/规划/01-项目定位与总体架构.md) 的分层组织;尚未到对应里程碑的模块以**可编译的占位包**存在,只声明边界与 `ErrNotImplemented`,不提供「看起来能用」的实现。
+
+```text
+cmd/shalekv/          主程序:当前提供引擎 CLI/REPL,M1a 接入 RESP serve
+internal/
+  resp/               接入层:RESP 编解码(占位,M1a)
+  server/             接入层:监听/连接/命令分发(占位,M1a)
+  command/            命令层:SET/GET/DEL/EXPIRE/TTL/CAS(占位,M1a)
+  storage/            存储内核门面:Open/Options/错误/统计(已可用)
+    lsm/              LSM 引擎:WAL/MemTable/SSTable/compaction/Bloom/块缓存
+  raft/               分布式层:Raft 状态/日志/复制/快照/成员变更(占位,M3)
+  shard/              分片路由:一致性哈希(占位,M4)
+  app/                应用层:seckill/rank/lock/syncer/dfs(占位,M2.5+)
+bench/                自研 load generator、原始数据与实验报告
+chaos/                故障注入 runner 与实验记录(占位,M3)
+deploy/               Docker / K8s 部署(占位,M4)
+scripts/              本地多进程集群与实验脚本(占位,M3)
+docs/                 规划、技术文档与方向分析
+```
+
+依赖方向:`server -> command -> storage`;`raft`/`shard`/`app` 只依赖 `storage` 的能力面,不直接依赖 `internal/storage/lsm`。
+
 ## 特性
 
 - **自研存储内核**:最简 LSM → 完整 LSM(分层 compaction、Bloom Filter、块缓存)——全部手写,不引现成引擎;Bitcask 仅作概念对照,不设实现里程碑;
 - **自研 Raft 共识**:选举、日志复制、快照、成员变更,支持多副本强一致与故障自动转移;
-- **Redis RESP 协议兼容**:`redis-cli` 直连操作,可直接验证;
+- **Redis RESP 协议兼容**(规划中):协议层待接入;当前 `cmd/shalekv` 提供引擎 CLI/REPL,可直接验证读写、扫描与 compaction;
 - **量化验证体系**:每个里程碑产出压测报告 / 对比报告 / 故障注入报告——「能跑」不算完成;
 - **业务应用层**:基于自研引擎的秒杀(CAS 预扣 + 限流)与租约式分布式锁,证明引擎能力能落地;
 - **云原生部署**(规划中):K8s StatefulSet + Headless Service 部署成真实网络集群。
@@ -69,14 +93,14 @@ flowchart TD
 - **GC 实验**:GOGC/sync.Pool/arena 对 P99 毛刺的影响;
 - 每份报告含:环境记录 + 单一变量声明 + 原始数据 + 诚实结论(允许"我方落后",必须定位原因)。
 
-> 当前状态:项目启动阶段(2026.12)。数据随里程碑推进填充,报告放 `bench/` 目录。
+> 当前状态:单机 LSM 引擎已落地(WAL / MemTable / SSTable / 分层 compaction / Bloom / 块缓存 / 崩溃恢复 / 快照 / TTL / CAS)。工程骨架已按分层建立,RESP 协议层、Raft、分片与应用层为占位包,随里程碑补齐;压测报告放 `bench/` 目录。
 
 ## 里程碑
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M1a | 最简 LSM + RESP + 首份压测报告 | 计划中 |
-| M1b | 完整 LSM(compaction/Bloom/块缓存) | 计划中 |
+| M1a | 最简 LSM + RESP + 首份压测报告 | 引擎完成;RESP/报告待补 |
+| M1b | 完整 LSM(compaction/Bloom/块缓存) | 核心完成;调优/对比待补 |
 | M2 | 并发优化 + GC 实验报告 | 计划中 |
 | M2.5 | 业务应用模块(秒杀/排行榜/分布式锁) | 计划中 |
 | M3 | Raft 完整实现 + 故障注入 | 计划中 |
@@ -98,16 +122,39 @@ flowchart TD
 | [07-实施计划与风险控制](docs/规划/07-实施计划与风险控制.md) | 阶段划分、里程碑依赖、风险对策、DoD |
 | [08-技术能力与项目落点](docs/规划/08-技术能力与项目落点.md) | 并发/锁/Go 调优/性能/存储/网络/分布式/高可用/扩展/业务/工程化 |
 | [09-前沿分布式研究方向](docs/规划/09-前沿分布式研究方向.md) | 向量检索存储、KV Cache、CXL、DST、共识、流式、持久化执行等前沿方向对比 |
+| [方向分析](docs/方向分析/README.md) | 十个候选方向的逐篇分析：崩溃语义可验证化、可验证删除、向量索引可靠性、故障爆炸半径、反事实崩溃分析、地理共识、CXL、Agent 记忆、Local-first、KV Cache |
+| [分布式项目类型分析](docs/关于分布式本身的项目类型分析/README.md) | 先把分布式拆成存储、计算、协调、消息、调度、同步等类型，再选项目与切口 |
+| [存储引擎技术路线](docs/技术文档/存储引擎/README.md) | 五条路线的原理、对比、选型与分布式接入 |
+| [分布式层技术选型](docs/技术文档/READEME.md) | 分片、路由、Raft、WAL、RESP KV API 的业界实现、取舍与 shalekv 落地方案 |
 
-## 快速开始(占位,随 M1a 落地更新)
+## 快速开始
 
 ```bash
 git clone https://github.com/<your-name>/shalekv.git
 cd shalekv
-go build ./cmd/shalekv
-./shalekv --port 9736
-redis-cli -p 9736 SET hello world
+
+# 构建单机引擎 CLI
+go build -o shalekv ./cmd/shalekv
+
+# 一次性命令
+./shalekv -dir ./data put hello world
+./shalekv -dir ./data get hello
+./shalekv -dir ./data scan
+./shalekv -dir ./data stats
+
+# 交互式 shell（put/get/del/scan/cas/putttl/flush/compact/stats）
+./shalekv -dir ./data
+
+# 测试与短基准
+go test ./...
+go test ./internal/storage/lsm -race
+go test ./internal/storage/lsm -bench=. -run '^$'
+
+# 或使用 Makefile
+make build && make test
 ```
+
+> 当前 `cmd/shalekv` 通过 `internal/storage` 门面操作单机 LSM 引擎;RESP 兼容层、Raft 与分片尚未接入。
 
 ## 诚实声明
 

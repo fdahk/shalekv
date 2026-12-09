@@ -1,0 +1,12 @@
+# build outputs
+/bin/
+/shalekv
+*.test
+*.prof
+coverage.out
+
+# local engine data
+/data/
+
+# macOS
+.DS_Store

@@ -5,6 +5,20 @@
 
 ---
 
+## 技术分析文档索引（2026-12）
+
+| 目录 | 文档 | 回答什么问题 |
+|---|---|---|
+| [分片](分片/README.md) | 分片：业界方案逐篇分析 | 00 总览 + TiKV / CockroachDB / HBase / Cassandra / Redis Cluster / DynamoDB 各一篇 |
+| [路由](路由/README.md) | 路由：业界方案逐篇分析 | 00 总览 + TiKV / CockroachDB / HBase / Cassandra / Redis Cluster / MongoDB 各一篇 |
+| [Raft](Raft/README.md) | Raft：业界实现逐篇分析 | 00 总览 + etcd-io/raft / hashicorp/raft / raft-rs / CockroachDB / Dragonboat 各一篇 |
+| [WAL](WAL/README.md) | WAL：业界实现逐篇分析 | 00 总览 + RocksDB / etcd / raft-engine / PostgreSQL / SQLite 各一篇 |
+| [RESP-KV-API](RESP-KV-API/README.md) | RESP / KV API：业界实现逐篇分析 | 00 总览 + Redis / Valkey / KeyDB / Dragonfly / Garnet / Twemproxy+Codis 各一篇 |
+
+> `存储引擎/` 是单机存储结构路线；本索引是分布式层（分片/路由/Raft）、持久化层（WAL）与协议层（RESP）的技术选型分析。
+
+---
+
 ## 0. 三档优先级与读法
 
 | 档 | 含义 | 用法 |
