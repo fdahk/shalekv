@@ -1,0 +1,69 @@
+{
+  "keys": 100000,
+  "value_size": 16,
+  "gets": 1000,
+  "memtable_bytes": 1048576,
+  "write_ms": 484.247,
+  "read_ms": 2.24,
+  "stats": {
+    "MemTableSize": 0,
+    "ImmutableSize": 0,
+    "Levels": [
+      {
+        "Level": 0,
+        "Files": 3,
+        "Size": 962772
+      },
+      {
+        "Level": 1,
+        "Files": 2,
+        "Size": 3012720
+      },
+      {
+        "Level": 2,
+        "Files": 0,
+        "Size": 0
+      },
+      {
+        "Level": 3,
+        "Files": 0,
+        "Size": 0
+      },
+      {
+        "Level": 4,
+        "Files": 0,
+        "Size": 0
+      },
+      {
+        "Level": 5,
+        "Files": 0,
+        "Size": 0
+      },
+      {
+        "Level": 6,
+        "Files": 0,
+        "Size": 0
+      }
+    ],
+    "Flushes": 11,
+    "Compactions": 2,
+    "CacheHits": 1007,
+    "CacheMisses": 863,
+    "GetCalls": 1000,
+    "SSTProbes": 4000,
+    "SSTReads": 1022,
+    "BlockReads": 1022,
+    "BloomChecks": 4000,
+    "BloomNegatives": 2978,
+    "ReadAmp": 5.022,
+    "LogicalWriteBytes": 2800000,
+    "WALBytes": 5700000,
+    "SSTWriteBytes": 6988871,
+    "WriteAmp": 4.531739642857143,
+    "FlushNanos": 144263292,
+    "CompactionNanos": 41498291,
+    "MaxPauseNanos": 21249458,
+    "StallCount": 0,
+    "StallNanos": 0
+  }
+}

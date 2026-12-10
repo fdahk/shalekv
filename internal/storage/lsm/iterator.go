@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// InternalIterator yields internal keys in ascending order.
+// InternalIterator 按 internal key 升序输出。
 type InternalIterator interface {
 	Valid() bool
 	Seek(key []byte)
@@ -16,9 +16,8 @@ type InternalIterator interface {
 	Close() error
 }
 
-// Iterator yields user-visible keys and values. It skips tombstones and
-// expired entries, and presents only versions visible at the iterator's
-// snapshot sequence.
+// Iterator 输出用户可见的 key/value：跳过墓碑与过期项，只展示在迭代器
+// 快照序列号上可见的版本。
 type Iterator struct {
 	iter    InternalIterator
 	seq     uint64

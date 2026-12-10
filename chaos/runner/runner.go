@@ -1,10 +1,9 @@
-// Package runner drives shalekv's fault-injection loops.
+// Package runner 驱动 shalekv 的故障注入循环。
 //
-// M3 acceptance: 50 random faults (kill -9 leader/follower, restart, network
-// partition), re-election within 1s, client error rate below 1%, and a full
-// key-by-key consistency check after every recovery.
+// M3 验收线：50 次随机故障（kill -9 leader/follower、重启、网络分区）、
+// 重新选主 ≤1s、客户端错误率 <1%、每次恢复后逐 key 一致性校验。
 //
-// Status: placeholder (M3).
+// 状态：占位（M3）。
 package runner
 
 import (
@@ -12,10 +11,10 @@ import (
 	"time"
 )
 
-// ErrNotImplemented is returned until the M3 runner lands.
+// ErrNotImplemented 在 M3 runner 落地前返回。
 var ErrNotImplemented = errors.New("chaos/runner: not implemented (planned M3)")
 
-// Action is one fault to inject.
+// Action 是一种要注入的故障。
 type Action string
 
 const (
@@ -25,7 +24,7 @@ const (
 	NetworkPartition Action = "network-partition"
 )
 
-// Config describes one fault-injection campaign.
+// Config 描述一轮故障注入实验。
 type Config struct {
 	Nodes    []string
 	Actions  []Action
@@ -33,14 +32,14 @@ type Config struct {
 	Interval time.Duration
 }
 
-// Report is the raw outcome of a campaign.
+// Report 是一轮实验的原始结果。
 type Report struct {
 	Rounds          int
 	Elections       int
 	Inconsistencies int
 }
 
-// Run executes cfg and returns its report.
+// Run 执行 cfg 并返回报告。
 func Run(cfg Config) (Report, error) {
 	_ = cfg
 	return Report{}, ErrNotImplemented

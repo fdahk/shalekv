@@ -24,7 +24,7 @@ func newReadState(mem, imm *memTable, levels [][]*fileMeta) *readState {
 	return &readState{refs: 1, mem: mem, imm: imm, levels: levels}
 }
 
-// acquireState pins a read view. The caller must call releaseState.
+// acquireState 会 pin 住一个读视图，调用方必须调用 releaseState。
 func (db *DB) acquireState() *readState {
 	for {
 		st := db.state.Load()
@@ -83,7 +83,7 @@ func (db *DB) addTable(t *table) {
 	db.tableMu.Unlock()
 }
 
-// DB is an LSM key-value store.
+// DB 是一个 LSM 键值存储实例。
 type DB struct {
 	opts Options
 	dir  string
@@ -127,9 +127,27 @@ type DB struct {
 
 	flushCount      atomic.Uint64
 	compactionCount atomic.Uint64
+
+	// 以下计数器全部用原子变量：Stats 可能被监控协程随时读取，
+	// 而 Get/Put 是热路径，不能为了统计再加一把全局锁。
+	// 计数从 Open 到 Close 累计，进程重启后归零。
+	getCalls          atomic.Uint64 // 用户发起的 Get/Snapshot.Get 次数，不含 CAS/Expire/Del 的内部存在性检查
+	sstProbes         atomic.Uint64 // 点查检查过的 SSTable 数，包含被 Bloom 否定的表
+	sstReads          atomic.Uint64 // Bloom 判定可能存在、真正进入索引/块读取的 SSTable 数
+	blockReads        atomic.Uint64 // 点查访问的 block 次数，包含 block cache 命中
+	bloomChecks       atomic.Uint64 // 点查执行 Bloom 判断的次数
+	bloomNegatives    atomic.Uint64 // Bloom 判定“一定不存在”的次数
+	logicalWriteBytes atomic.Uint64 // 用户逻辑字节：put 计 key+value，delete 只计 key，TTL 元数据不计
+	walBytes          atomic.Uint64 // WAL 物理字节：batch payload + 8B record header
+	sstWriteBytes     atomic.Uint64 // flush/compaction 写出的 SST 文件逻辑字节
+	flushNanos        atomic.Uint64 // flush 累计耗时
+	compactionNanos   atomic.Uint64 // compaction 累计耗时
+	maxPauseNanos     atomic.Uint64 // 单次 flush/compaction 的最大停顿
+	stallCount        atomic.Uint64 // 写线程等待 immutable memtable flush 的次数
+	stallNanos        atomic.Uint64 // 写线程等待 flush 的累计时长
 }
 
-// Open opens (or creates) a database directory.
+// Open 打开（或创建）一个数据库目录。
 func Open(opts Options) (*DB, error) {
 	opts = opts.withDefaults()
 	if opts.Dir == "" {
@@ -196,8 +214,7 @@ func Open(opts Options) (*DB, error) {
 	}
 	db.nextFileNum.Store(next)
 
-	// Remove SSTables that are not referenced by the manifest (partial
-	// compaction outputs from a crash).
+	// 删除 manifest 未引用的 SSTable（崩溃留下的 compaction 半成品输出）。
 	refs := allFiles(m.Levels)
 	ssts, err := listFileNumbers(opts.Dir, ".sst")
 	if err != nil {
@@ -385,28 +402,62 @@ func (db *DB) recoverWALs() error {
 	return nil
 }
 
-// Put inserts or overwrites a key.
+// Put 插入或覆盖一个 key。
 func (db *DB) Put(key, value []byte) error {
 	b := &Batch{}
 	b.Put(key, value)
 	return db.Write(b)
 }
 
-// PutWithTTL inserts a key that expires after ttl.
+// PutWithTTL 插入一个 ttl 后过期的 key。
 func (db *DB) PutWithTTL(key, value []byte, ttl time.Duration) error {
 	b := &Batch{}
 	b.PutWithTTL(key, value, ttl)
 	return db.Write(b)
 }
 
-// Delete removes a key by writing a tombstone.
+// Delete 通过写入墓碑删除 key。
 func (db *DB) Delete(key []byte) error {
 	b := &Batch{}
 	b.Delete(key)
 	return db.Write(b)
 }
 
-// Write atomically applies a batch.
+// DeleteIfExists 删除 key，并返回它是否存在。存在性检查与写墓碑都在写锁内
+// 完成，因此并发 DEL 同一个 key 时只有一个调用会返回成功。
+func (db *DB) DeleteIfExists(key []byte) (bool, error) {
+	if err := db.checkClosed(); err != nil {
+		return false, err
+	}
+	if len(key) == 0 {
+		return false, fmt.Errorf("lsm: empty key")
+	}
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	if err := db.checkBgErr(); err != nil {
+		return false, err
+	}
+	st := db.acquireState()
+	if st == nil {
+		return false, ErrClosed
+	}
+	_, err := db.getRecordFromState(st, key, db.lastSeq.Load(), nil)
+	db.releaseState(st)
+	if err == ErrNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	b := &Batch{}
+	b.Delete(key)
+	if err := db.writeLocked(b); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Write 原子地应用一个 batch。
 func (db *DB) Write(b *Batch) error {
 	if b == nil || len(b.ops) == 0 {
 		return nil
@@ -422,6 +473,10 @@ func (db *DB) Write(b *Batch) error {
 	return db.writeLocked(b)
 }
 
+// writeLocked 在持有 writeMu 的前提下完成一次原子批写。
+//
+// 顺序不可交换：先追加 WAL，再写 memtable，最后按需 fsync。若先写 memtable
+// 后写 WAL，崩溃恢复会丢掉已经对读可见、但从未落盘的数据。
 func (db *DB) writeLocked(b *Batch) error {
 	if err := db.checkBgErr(); err != nil {
 		return err
@@ -436,6 +491,21 @@ func (db *DB) writeLocked(b *Batch) error {
 	if err := db.wal.append(payload); err != nil {
 		return err
 	}
+
+	// 写放大口径：logicalWriteBytes 只算用户 key+value；delete 没有 value，
+	// 只计 key；TTL 的 8B 过期时间属于元数据，不计入逻辑字节。
+	// walBytes 计 WAL 真实写入量（payload + 8B record header），manifest 的
+	// 写入不计入这里，否则会把空间管理开销混进写放大。
+	var logical uint64
+	for _, op := range b.ops {
+		logical += uint64(len(op.key))
+		if op.kind != kindDelete {
+			logical += uint64(len(op.value))
+		}
+	}
+	db.logicalWriteBytes.Add(logical)
+	db.walBytes.Add(uint64(len(payload) + 8))
+
 	mem := db.mem.Load()
 	for i, op := range b.ops {
 		ik := makeInternalKey(op.key, base+uint64(i), op.kind)
@@ -444,6 +514,9 @@ func (db *DB) writeLocked(b *Batch) error {
 	db.lastSeq.Store(base + uint64(len(b.ops)) - 1)
 
 	if db.opts.SyncMode == SyncAlways {
+		// 优化点（M2 group commit）：当前在 writeMu 内逐个 fsync，吞吐被单次
+		// fsync 延迟锁死。后续要把“追加 WAL”和“批量 fsync”拆开，并保证
+		// WAL 轮转/关闭时旧文件不会被漏 sync；这是 bench 对比里最明显的瓶颈。
 		if err := db.wal.sync(); err != nil {
 			return err
 		}
@@ -456,8 +529,23 @@ func (db *DB) writeLocked(b *Batch) error {
 	return nil
 }
 
+// rotateLocked 把写满的 memtable 切成 immutable，并创建新 WAL。
+//
+// 写 stall 埋点：如果上一个 immutable 还没 flush 完，写线程会在 writeMu 内
+// 等待，所有并发写一起被阻塞——这是写 P999 的主要来源之一。这里单独记录
+// “等 immutable”的次数与时长，不把创建 WAL 的时间算进去。
 func (db *DB) rotateLocked() error {
+	var stallStart time.Time
+	defer func() {
+		if !stallStart.IsZero() {
+			db.stallCount.Add(1)
+			db.stallNanos.Add(uint64(time.Since(stallStart)))
+		}
+	}()
 	for db.imm.Load() != nil {
+		if stallStart.IsZero() {
+			stallStart = time.Now()
+		}
 		if db.closed.Load() {
 			return ErrClosed
 		}
@@ -465,6 +553,12 @@ func (db *DB) rotateLocked() error {
 			return err
 		}
 		db.flushCond.Wait()
+	}
+	// 正常路径在这里结束等待；清零避免 defer 把后续建 WAL 的时间也算进 stall。
+	if !stallStart.IsZero() {
+		db.stallCount.Add(1)
+		db.stallNanos.Add(uint64(time.Since(stallStart)))
+		stallStart = time.Time{}
 	}
 	if db.closed.Load() {
 		return ErrClosed
@@ -511,12 +605,12 @@ func (db *DB) rotateLocked() error {
 	select {
 	case db.flushCh <- oldMem:
 	case <-db.closeCh:
-		// Close will flush the immutable memtable synchronously.
+		// Close 会同步 flush immutable memtable。
 	}
 	return nil
 }
 
-// Sync forces the current WAL to stable storage.
+// Sync 强制把当前 WAL 刷到稳定存储。
 func (db *DB) Sync() error {
 	if err := db.checkClosed(); err != nil {
 		return err
@@ -529,7 +623,79 @@ func (db *DB) Sync() error {
 	return db.wal.sync()
 }
 
-// Get returns the value for key, or ErrNotFound.
+// readStats 是一次用户点查的局部统计。
+//
+// 设计点：如果每探测一个 SSTable 就原子递增一次全局计数器，多核读会被同一
+// 缓存行争用；所以这里先写栈上的局部结构，单次 Get 结束时统一汇总。
+type readStats struct {
+	sstProbes      uint64
+	sstReads       uint64
+	blockReads     uint64
+	bloomChecks    uint64
+	bloomNegatives uint64
+}
+
+// 以下方法都允许 nil receiver：CAS/Expire/DeleteIfExists 会复用点查路径，
+// 但它们属于内部存在性检查，不应计入用户读放大，调用时直接传 nil。
+func (rs *readStats) probeSST() {
+	if rs != nil {
+		rs.sstProbes++
+	}
+}
+
+func (rs *readStats) readSST() {
+	if rs != nil {
+		rs.sstReads++
+	}
+}
+
+func (rs *readStats) blockRead() {
+	if rs != nil {
+		rs.blockReads++
+	}
+}
+
+func (rs *readStats) bloomCheck() {
+	if rs != nil {
+		rs.bloomChecks++
+	}
+}
+
+func (rs *readStats) bloomNegative() {
+	if rs != nil {
+		rs.bloomNegatives++
+	}
+}
+
+// recordRead 把一次用户点查的局部统计汇总到全局原子计数器。
+// 注意：只在真正对外返回的 Get/Snapshot.Get 上调用；内部写路径的存在性
+// 检查不计入 getCalls，否则读放大会被 CAS/EXPIRE 等操作稀释。
+func (db *DB) recordRead(rs *readStats) {
+	db.getCalls.Add(1)
+	if rs == nil {
+		return
+	}
+	db.sstProbes.Add(rs.sstProbes)
+	db.sstReads.Add(rs.sstReads)
+	db.blockReads.Add(rs.blockReads)
+	db.bloomChecks.Add(rs.bloomChecks)
+	db.bloomNegatives.Add(rs.bloomNegatives)
+}
+
+// recordPause 记录单次 flush/compaction 的最大停顿。
+// 这里用 CAS 而不是互斥锁：维护操作本来就在后台串行执行，最大值更新冲突
+// 极少，CAS 不会给读路径增加锁竞争。
+func (db *DB) recordPause(d time.Duration) {
+	n := uint64(d)
+	for {
+		old := db.maxPauseNanos.Load()
+		if n <= old || db.maxPauseNanos.CompareAndSwap(old, n) {
+			return
+		}
+	}
+}
+
+// Get 返回 key 的值；key 不存在或已过期时返回 ErrNotFound。
 func (db *DB) Get(key []byte) ([]byte, error) {
 	if err := db.checkClosed(); err != nil {
 		return nil, err
@@ -539,81 +705,176 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 		return nil, ErrClosed
 	}
 	defer db.releaseState(st)
-	return db.getFromState(st, key, db.lastSeq.Load())
+	var rs readStats
+	rec, err := db.getRecordFromState(st, key, db.lastSeq.Load(), &rs)
+	db.recordRead(&rs)
+	if err != nil {
+		return nil, err
+	}
+	return rec.value, nil
+}
+
+// TTL 返回 key 的剩余存活时间。key 存在但没有 TTL 时 hasExpiry 为 false；
+// key 不存在或已经过期时返回 ErrNotFound。
+func (db *DB) TTL(key []byte) (ttl time.Duration, hasExpiry bool, err error) {
+	if err := db.checkClosed(); err != nil {
+		return 0, false, err
+	}
+	st := db.acquireState()
+	if st == nil {
+		return 0, false, ErrClosed
+	}
+	defer db.releaseState(st)
+	rec, err := db.getRecordFromState(st, key, db.lastSeq.Load(), nil)
+	if err != nil {
+		return 0, false, err
+	}
+	if rec.kind != kindPutTTL {
+		return 0, false, nil
+	}
+	remaining := time.Duration(rec.expireAt - time.Now().UnixNano())
+	if remaining <= 0 {
+		return 0, false, ErrNotFound
+	}
+	return remaining, true, nil
+}
+
+// Expire 给已存在的 key 设置 TTL；ttl <= 0 表示删除该 key，并返回它是否存在。
+// 读改写过程在写锁内完成，因此不会与 Put/Delete/CAS 竞态。
+func (db *DB) Expire(key []byte, ttl time.Duration) (bool, error) {
+	if err := db.checkClosed(); err != nil {
+		return false, err
+	}
+	if len(key) == 0 {
+		return false, fmt.Errorf("lsm: empty key")
+	}
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	if err := db.checkBgErr(); err != nil {
+		return false, err
+	}
+	st := db.acquireState()
+	if st == nil {
+		return false, ErrClosed
+	}
+	rec, err := db.getRecordFromState(st, key, db.lastSeq.Load(), nil)
+	db.releaseState(st)
+	if err == ErrNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	b := &Batch{}
+	if ttl <= 0 {
+		b.Delete(key)
+	} else {
+		b.PutWithTTL(key, rec.value, ttl)
+	}
+	if err := db.writeLocked(b); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type record struct {
+	value    []byte
+	kind     byte
+	expireAt int64
 }
 
 func (db *DB) getFromState(st *readState, key []byte, seq uint64) ([]byte, error) {
+	rec, err := db.getRecordFromState(st, key, seq, nil)
+	if err != nil {
+		return nil, err
+	}
+	return rec.value, nil
+}
+
+// getRecordFromState 按“memtable → immutable → L0 新到旧 → L1..Ln”的顺序查找。
+//
+// rs 为 nil 表示调用方不关心读放大（CAS/EXPIRE/DEL 的内部检查）；用户 Get 会
+// 传入局部统计，由 recordRead 汇总。这里只统计 SSTable/block，不统计 memtable
+// 命中，因为 memtable 查找不产生磁盘读放大。
+func (db *DB) getRecordFromState(st *readState, key []byte, seq uint64, rs *readStats) (record, error) {
 	if st == nil || len(key) == 0 {
-		return nil, ErrNotFound
+		return record{}, ErrNotFound
 	}
 	lookup := lookupInternalKey(key, seq)
 
-	checkMem := func(m *memTable) ([]byte, bool, error) {
+	checkMem := func(m *memTable) (record, bool, error) {
 		if m == nil {
-			return nil, false, nil
+			return record{}, false, nil
 		}
 		ik, raw, ok := m.get(lookup)
 		if !ok || !bytes.Equal(userKey(ik), key) || seqNum(ik) > seq {
-			return nil, false, nil
+			return record{}, false, nil
 		}
-		v, err := decodeResult(ik, raw)
-		return v, true, err
+		rec, err := decodeRecord(ik, raw)
+		return rec, true, err
 	}
 
-	if v, found, err := checkMem(st.mem); found {
-		return v, err
+	if rec, found, err := checkMem(st.mem); found {
+		return rec, err
 	}
-	if v, found, err := checkMem(st.imm); found {
-		return v, err
+	if rec, found, err := checkMem(st.imm); found {
+		return rec, err
 	}
 
+	// L0 文件之间 key range 可能重叠，必须从新到旧逐个探测；这里统计的是
+	// “探测了几个表”，被 Bloom 否定的表也会计入 sstProbes，但不会计入 sstReads。
 	if len(st.levels) > 0 {
 		for _, f := range st.levels[0] {
+			rs.probeSST()
 			t := db.tableFor(f.Number)
 			if t == nil {
-				return nil, fmt.Errorf("%w: missing table %d", ErrCorruption, f.Number)
+				return record{}, fmt.Errorf("%w: missing table %d", ErrCorruption, f.Number)
 			}
-			ik, raw, found, err := t.get(lookup, seq)
+			ik, raw, found, err := t.get(lookup, seq, rs)
 			if err != nil {
-				return nil, err
+				return record{}, err
 			}
 			if found {
-				return decodeResult(ik, raw)
+				return decodeRecord(ik, raw)
 			}
 		}
 	}
+	// L1+ 内文件有序不重叠，findFile 二分只选一个候选；选不中就不产生 SST 探测。
 	for level := 1; level < len(st.levels); level++ {
 		f := findFile(st.levels[level], key)
 		if f == nil {
 			continue
 		}
+		rs.probeSST()
 		t := db.tableFor(f.Number)
 		if t == nil {
-			return nil, fmt.Errorf("%w: missing table %d", ErrCorruption, f.Number)
+			return record{}, fmt.Errorf("%w: missing table %d", ErrCorruption, f.Number)
 		}
-		ik, raw, found, err := t.get(lookup, seq)
+		ik, raw, found, err := t.get(lookup, seq, rs)
 		if err != nil {
-			return nil, err
+			return record{}, err
 		}
 		if found {
-			return decodeResult(ik, raw)
+			return decodeRecord(ik, raw)
 		}
 	}
-	return nil, ErrNotFound
+	return record{}, ErrNotFound
 }
 
-func decodeResult(ik, raw []byte) ([]byte, error) {
-	switch kindOf(ik) {
+func decodeRecord(ik, raw []byte) (record, error) {
+	kind := kindOf(ik)
+	switch kind {
 	case kindDelete:
-		return nil, ErrNotFound
+		return record{}, ErrNotFound
 	case kindPutTTL:
-		if isExpired(kindOf(ik), raw, time.Now().UnixNano()) {
-			return nil, ErrNotFound
+		if isExpired(kind, raw, time.Now().UnixNano()) {
+			return record{}, ErrNotFound
 		}
-		v, _ := decodeKindValue(kindOf(ik), raw)
-		return cloneBytes(v), nil
+		v, expireAt := decodeKindValue(kind, raw)
+		return record{value: cloneBytes(v), kind: kind, expireAt: expireAt}, nil
 	default:
-		return cloneBytes(raw), nil
+		return record{value: cloneBytes(raw), kind: kindPut}, nil
 	}
 }
 
@@ -650,9 +911,8 @@ func (db *DB) buildIters(st *readState) ([]InternalIterator, error) {
 	return iters, nil
 }
 
-// NewIterator returns an iterator over [start, end). The iterator holds a read
-// lock on the active memtable and pins the current file set, so callers must
-// Close it promptly.
+// NewIterator 返回 [start, end) 区间上的迭代器。迭代器会对活跃 memtable
+// 持有读锁并 pin 住当前文件集合，调用方必须尽快 Close。
 func (db *DB) NewIterator(start, end []byte) (*Iterator, error) {
 	if err := db.checkClosed(); err != nil {
 		return nil, err
@@ -674,13 +934,13 @@ func (db *DB) NewIterator(start, end []byte) (*Iterator, error) {
 	}), nil
 }
 
-// Scan is an alias for NewIterator.
+// Scan 是 NewIterator 的别名。
 func (db *DB) Scan(start, end []byte) (*Iterator, error) {
 	return db.NewIterator(start, end)
 }
 
-// CAS atomically replaces the value of key if it equals expected. A nil
-// expected means the key must be absent.
+// CAS 在 key 的当前值等于 expected 时原子替换为 value；expected 为 nil
+// 表示 key 必须不存在。
 func (db *DB) CAS(key, expected, value []byte) (bool, error) {
 	if err := db.checkClosed(); err != nil {
 		return false, err
@@ -792,7 +1052,12 @@ func (db *DB) triggerCompaction() {
 	}
 }
 
-func (db *DB) flushMemLocked(m *memTable) error {
+// flushMemLocked 把 immutable memtable 写成一个 L0 SSTable。
+//
+// flush 停顿埋点从写 SST 开始，到 manifest 提交、readState 切换完成结束；
+// 空 memtable 的快速路径不计时，否则会把无意义的切换算进 flush 延迟。
+// 注意：这段代码在后台 flushLoop 或 Close 中执行，计时包含磁盘 I/O。
+func (db *DB) flushMemLocked(m *memTable) (err error) {
 	if m == nil {
 		return nil
 	}
@@ -814,6 +1079,13 @@ func (db *DB) flushMemLocked(m *memTable) error {
 		return nil
 	}
 
+	start := time.Now()
+	defer func() {
+		d := time.Since(start)
+		db.flushNanos.Add(uint64(d))
+		db.recordPause(d)
+	}()
+
 	num := db.allocFileNum()
 	w, err := newTableWriter(db.dir, num, db.opts)
 	if err != nil {
@@ -832,6 +1104,9 @@ func (db *DB) flushMemLocked(m *memTable) error {
 	if err != nil {
 		return err
 	}
+	// SST 写放大按文件逻辑大小统计。即使后续 manifest 提交失败、文件被删除，
+	// 这些字节也已经真实写到了磁盘，因此在这里计数，而不是等提交成功后再加。
+	db.sstWriteBytes.Add(uint64(meta.Size))
 	t, err := openTable(db.dir, meta, db.cache)
 	if err != nil {
 		_ = os.Remove(sstPath(db.dir, meta.Number))
@@ -873,7 +1148,7 @@ func (db *DB) flushMemLocked(m *memTable) error {
 	return nil
 }
 
-// Compact runs compactions until no level exceeds its target.
+// Compact 反复执行 compaction，直到没有层超过目标大小。
 func (db *DB) Compact() error {
 	if err := db.checkClosed(); err != nil {
 		return err
@@ -893,7 +1168,7 @@ func (db *DB) Compact() error {
 	}
 }
 
-// Flush freezes the current memtable and waits until it reaches L0.
+// Flush 冻结当前 memtable，并等待它落成 L0。
 func (db *DB) Flush() error {
 	if err := db.checkClosed(); err != nil {
 		return err
@@ -923,7 +1198,7 @@ func (db *DB) Flush() error {
 	return nil
 }
 
-// Close flushes outstanding data, stops background work and releases files.
+// Close flush 未落盘数据、停止后台任务并释放文件。
 func (db *DB) Close() error {
 	if db.closed.Swap(true) {
 		return nil
@@ -958,7 +1233,7 @@ func (db *DB) Close() error {
 		db.manifest.NextFileNumber = db.nextFileNum.Load()
 		db.manifest.LastSequence = db.lastSeq.Load()
 		if firstErr == nil {
-			// Everything was flushed; no WAL replay is needed on next open.
+			// 所有数据都已 flush，下次打开不需要重放 WAL。
 			db.manifest.LogNumber = db.nextFileNum.Load()
 		}
 		if err := saveManifest(db.dir, db.manifest); err != nil && firstErr == nil {
@@ -989,14 +1264,18 @@ func (db *DB) Close() error {
 	return firstErr
 }
 
-// LevelStats summarizes one level.
+// LevelStats 汇总一层的文件数与字节数。
 type LevelStats struct {
 	Level int
 	Files int
 	Size  int64
 }
 
-// Stats is a point-in-time summary of the engine.
+// Stats 是引擎某一时刻的统计快照。
+//
+// 读写放大字段是进程生命周期内的累计值，重启后归零；ReadAmp/WriteAmp 是
+// 按累计值现算的派生指标，不是滑动窗口。做对比实验时必须在同一进程内读取，
+// 或者在报告里注明重启点，否则会低估放大。
 type Stats struct {
 	MemTableSize  int64
 	ImmutableSize int64
@@ -1005,8 +1284,38 @@ type Stats struct {
 	Compactions   uint64
 	CacheHits     uint64
 	CacheMisses   uint64
+
+	// 用户读路径统计。GetCalls 只统计 Get/Snapshot.Get，不含内部存在性检查。
+	GetCalls       uint64
+	SSTProbes      uint64
+	SSTReads       uint64
+	BlockReads     uint64
+	BloomChecks    uint64
+	BloomNegatives uint64
+	// ReadAmp = (SSTProbes + BlockReads) / GetCalls，口径是“每次点查探测的
+	// 表数 + 读的 block 数”。它是粗略上界：SSTProbes 包含被 Bloom 否定的表，
+	// 这些表没有产生块读；精确的磁盘读放大还要结合 CacheMisses。
+	ReadAmp float64
+
+	// 用户写路径与磁盘写入统计。
+	LogicalWriteBytes uint64
+	WALBytes          uint64
+	SSTWriteBytes     uint64
+	// WriteAmp = (WALBytes + SSTWriteBytes) / LogicalWriteBytes。
+	WriteAmp float64
+
+	// 维护停顿统计。MaxPauseNanos 是单次 flush/compaction 的最大墙钟耗时，
+	// 不是所有并发维护操作之和；StallCount 是写线程等待 immutable flush 的次数。
+	FlushNanos      uint64
+	CompactionNanos uint64
+	MaxPauseNanos   uint64
+	StallCount      uint64
+	StallNanos      uint64
 }
 
+// Stats 返回当前统计快照。计数用原子变量读取，不需要持有 writeMu；
+// 但 Levels/MemTableSize 依赖 readState，因此会和并发 flush/compaction
+// 有一个很短的时间窗口，属于观测值而不是事务性快照。
 func (db *DB) Stats() Stats {
 	st := db.acquireState()
 	if st == nil {
@@ -1030,15 +1339,38 @@ func (db *DB) Stats() Stats {
 	s.Flushes = db.flushCount.Load()
 	s.Compactions = db.compactionCount.Load()
 	s.CacheHits, s.CacheMisses = db.cache.stats()
+
+	s.GetCalls = db.getCalls.Load()
+	s.SSTProbes = db.sstProbes.Load()
+	s.SSTReads = db.sstReads.Load()
+	s.BlockReads = db.blockReads.Load()
+	s.BloomChecks = db.bloomChecks.Load()
+	s.BloomNegatives = db.bloomNegatives.Load()
+	if s.GetCalls > 0 {
+		s.ReadAmp = float64(s.SSTProbes+s.BlockReads) / float64(s.GetCalls)
+	}
+
+	s.LogicalWriteBytes = db.logicalWriteBytes.Load()
+	s.WALBytes = db.walBytes.Load()
+	s.SSTWriteBytes = db.sstWriteBytes.Load()
+	if s.LogicalWriteBytes > 0 {
+		s.WriteAmp = float64(s.WALBytes+s.SSTWriteBytes) / float64(s.LogicalWriteBytes)
+	}
+
+	s.FlushNanos = db.flushNanos.Load()
+	s.CompactionNanos = db.compactionNanos.Load()
+	s.MaxPauseNanos = db.maxPauseNanos.Load()
+	s.StallCount = db.stallCount.Load()
+	s.StallNanos = db.stallNanos.Load()
 	return s
 }
 
-// BackgroundError returns the first background maintenance error.
+// BackgroundError 返回第一个后台维护错误。
 func (db *DB) BackgroundError() error {
 	return db.checkBgErr()
 }
 
-// Snapshot is a consistent read view. It must be closed.
+// Snapshot 是一致性读视图，使用完必须 Close。
 type Snapshot struct {
 	db     *DB
 	seq    uint64
@@ -1047,7 +1379,7 @@ type Snapshot struct {
 	closed bool
 }
 
-// NewSnapshot captures a consistent read view.
+// NewSnapshot 捕获一个一致性读视图。
 func (db *DB) NewSnapshot() (*Snapshot, error) {
 	if err := db.checkClosed(); err != nil {
 		return nil, err
@@ -1062,7 +1394,9 @@ func (db *DB) NewSnapshot() (*Snapshot, error) {
 	return s, nil
 }
 
-// Get reads a key at the snapshot's sequence.
+// Get 在快照的序列号上读取 key。
+// Get 在快照的序列号上读取 key。快照读同样算一次用户点查，
+// 因此也计入读放大；但它固定使用创建快照时的 readState，不会看到后续写入。
 func (s *Snapshot) Get(key []byte) ([]byte, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -1070,11 +1404,16 @@ func (s *Snapshot) Get(key []byte) ([]byte, error) {
 		return nil, ErrClosed
 	}
 	s.mu.Unlock()
-	return s.db.getFromState(s.state, key, s.seq)
+	var rs readStats
+	rec, err := s.db.getRecordFromState(s.state, key, s.seq, &rs)
+	s.db.recordRead(&rs)
+	if err != nil {
+		return nil, err
+	}
+	return rec.value, nil
 }
 
-// NewIterator returns an iterator at the snapshot. The iterator must be closed
-// before the snapshot.
+// NewIterator 返回快照上的迭代器；迭代器必须先于快照关闭。
 func (s *Snapshot) NewIterator(start, end []byte) (*Iterator, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -1089,7 +1428,7 @@ func (s *Snapshot) NewIterator(start, end []byte) (*Iterator, error) {
 	return newUserIterator(newMergeIter(iters), s.seq, start, end, nil), nil
 }
 
-// Close releases the snapshot and its pinned files.
+// Close 释放快照及其 pin 住的文件。
 func (s *Snapshot) Close() error {
 	s.mu.Lock()
 	if s.closed {

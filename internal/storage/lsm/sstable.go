@@ -318,11 +318,22 @@ func (t *table) readBlock(idx indexEntry) ([]byte, error) {
 	return data, nil
 }
 
-func (t *table) get(lookup []byte, snapshot uint64) ([]byte, []byte, bool, error) {
+// get 在一个 SSTable 内做点查。
+//
+// 统计口径：Bloom 否定只算一次“探测”（sstProbes），不算 sstReads/blockReads；
+// Bloom 通过后才进入索引与 block 读取，此时 sstReads++，每读一个 block 再
+// blockReads++。这样可以把“元数据探测”和“真实块读”分开，避免把 Bloom 的
+// 优化效果从读放大里抹掉。
+func (t *table) get(lookup []byte, snapshot uint64, rs *readStats) ([]byte, []byte, bool, error) {
 	target := userKey(lookup)
-	if t.bloom != nil && !t.bloom.mayContain(target) {
-		return nil, nil, false, nil
+	if t.bloom != nil {
+		rs.bloomCheck()
+		if !t.bloom.mayContain(target) {
+			rs.bloomNegative()
+			return nil, nil, false, nil
+		}
 	}
+	rs.readSST()
 	bi := sort.Search(len(t.index), func(i int) bool {
 		return bytes.Compare(userKey(t.index[i].lastKey), target) >= 0
 	})
@@ -330,6 +341,7 @@ func (t *table) get(lookup []byte, snapshot uint64) ([]byte, []byte, bool, error
 		return nil, nil, false, nil
 	}
 	for ; bi < len(t.index); bi++ {
+		rs.blockRead()
 		data, err := t.readBlock(t.index[bi])
 		if err != nil {
 			return nil, nil, false, err

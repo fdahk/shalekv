@@ -2,41 +2,40 @@ package lsm
 
 import "time"
 
-// SyncMode controls when the WAL is fsynced.
+// SyncMode 控制 WAL 何时执行 fsync。
 type SyncMode int
 
 const (
-	// SyncAlways fsyncs the WAL before a write returns.
+	// SyncAlways：写返回前先 fsync WAL，可靠但吞吐受单次 fsync 延迟限制。
 	SyncAlways SyncMode = iota
-	// SyncInterval fsyncs the WAL periodically in the background.
+	// SyncInterval：后台按固定间隔 fsync，崩溃时可能丢最后一个间隔内的写。
 	SyncInterval
-	// SyncNever leaves fsync to the operating system.
+	// SyncNever：完全交给操作系统调度，吞吐最高但故障时可能丢尾部数据。
 	SyncNever
 )
 
-// Options configures a DB.
+// Options 配置一个 DB 实例。
 type Options struct {
 	Dir string
 
-	// MemTableSize is the approximate memory budget of one memtable.
+	// MemTableSize 是单个 memtable 的近似内存预算。
 	MemTableSize int
-	// BlockSize is the target uncompressed data block size in an SSTable.
+	// BlockSize 是 SSTable 数据块的目标未压缩大小。
 	BlockSize int
-	// BloomBitsPerKey controls the false-positive rate of SSTable bloom filters.
+	// BloomBitsPerKey 控制 SSTable Bloom 过滤器的误判率：位数越多误判越低，
+	// 但每个 key 占用的内存和 SST 空间也越大。
 	BloomBitsPerKey int
-	// BlockCacheSize is the byte budget of the shared SSTable block cache.
-	// A negative value disables the cache.
+	// BlockCacheSize 是共享 SSTable block cache 的字节预算；负值表示禁用缓存。
 	BlockCacheSize int64
 
-	// L0CompactionTrigger is the L0 file count that starts a compaction.
+	// L0CompactionTrigger 是触发 L0 compaction 的文件数阈值。
 	L0CompactionTrigger int
-	// LevelBaseSize is the target byte size of L1; deeper levels grow by
-	// LevelMultiplier.
+	// LevelBaseSize 是 L1 的目标字节大小，更深层按 LevelMultiplier 递增。
 	LevelBaseSize   int64
 	LevelMultiplier int
-	// MaxLevels includes L0. Seven means L0..L6.
+	// MaxLevels 包含 L0；例如 7 表示 L0..L6。
 	MaxLevels int
-	// TargetFileSize is the target output file size of flush and compaction.
+	// TargetFileSize 是 flush 与 compaction 输出文件的目标大小。
 	TargetFileSize int64
 
 	SyncMode     SyncMode
@@ -77,8 +76,8 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// maxBytesForLevel returns the target size of a level. L0 is governed by file
-// count instead, so it returns zero.
+// maxBytesForLevel 返回某一层的目标字节数。L0 由文件数控制而不是字节数，
+// 因此这里返回 0。
 func (o Options) maxBytesForLevel(level int) int64 {
 	if level <= 0 {
 		return 0

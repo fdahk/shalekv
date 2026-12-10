@@ -57,8 +57,7 @@ func decodeBlock(data []byte) ([]kvEntry, error) {
 	return entries, nil
 }
 
-// writeBlock writes an 8-byte header (CRC32C + length) followed by data and
-// returns the number of bytes written.
+// writeBlock 先写 8 字节头（CRC32C + 长度），再写数据，返回写入字节数。
 func writeBlock(w io.Writer, data []byte) (int64, error) {
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[:4], crc32.Checksum(data, castagnoli))

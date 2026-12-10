@@ -47,20 +47,21 @@ flowchart TD
 代码按 [`docs/规划/01-项目定位与总体架构.md`](docs/规划/01-项目定位与总体架构.md) 的分层组织;尚未到对应里程碑的模块以**可编译的占位包**存在,只声明边界与 `ErrNotImplemented`,不提供「看起来能用」的实现。
 
 ```text
-cmd/shalekv/          主程序:当前提供引擎 CLI/REPL,M1a 接入 RESP serve
+cmd/shalekv/          主程序:引擎 CLI/REPL + RESP serve 子命令
+cmd/shalekv-bench/    自研压测入口
 internal/
-  resp/               接入层:RESP 编解码(占位,M1a)
-  server/             接入层:监听/连接/命令分发(占位,M1a)
-  command/            命令层:SET/GET/DEL/EXPIRE/TTL/CAS(占位,M1a)
+  resp/               接入层:RESP 编解码(已可用,M1a)
+  server/             接入层:监听/连接/命令分发/优雅关闭(已可用,M1a)
+  command/            命令层:PING/SET/GET/DEL/EXISTS/EXPIRE/TTL/CAS(已可用,M1a)
   storage/            存储内核门面:Open/Options/错误/统计(已可用)
     lsm/              LSM 引擎:WAL/MemTable/SSTable/compaction/Bloom/块缓存
   raft/               分布式层:Raft 状态/日志/复制/快照/成员变更(占位,M3)
   shard/              分片路由:一致性哈希(占位,M4)
   app/                应用层:seckill/rank/lock/syncer/dfs(占位,M2.5+)
-bench/                自研 load generator、原始数据与实验报告
+bench/                loadgen/compare/amplification + 原始数据 + 报告
 chaos/                故障注入 runner 与实验记录(占位,M3)
 deploy/               Docker / K8s 部署(占位,M4)
-scripts/              本地多进程集群与实验脚本(占位,M3)
+scripts/              本地实验脚本(crash-test.sh 已可用)
 docs/                 规划、技术文档与方向分析
 ```
 
@@ -70,7 +71,7 @@ docs/                 规划、技术文档与方向分析
 
 - **自研存储内核**:最简 LSM → 完整 LSM(分层 compaction、Bloom Filter、块缓存)——全部手写,不引现成引擎;Bitcask 仅作概念对照,不设实现里程碑;
 - **自研 Raft 共识**:选举、日志复制、快照、成员变更,支持多副本强一致与故障自动转移;
-- **Redis RESP 协议兼容**(规划中):协议层待接入;当前 `cmd/shalekv` 提供引擎 CLI/REPL,可直接验证读写、扫描与 compaction;
+- **Redis RESP 协议兼容**(核心子集):自研 RESP2 编解码 + TCP 服务,PING/SET/GET/DEL/EXISTS/EXPIRE/TTL/CAS 可经 `redis-cli` 或任意 RESP 客户端直接操作;
 - **量化验证体系**:每个里程碑产出压测报告 / 对比报告 / 故障注入报告——「能跑」不算完成;
 - **业务应用层**:基于自研引擎的秒杀(CAS 预扣 + 限流)与租约式分布式锁,证明引擎能力能落地;
 - **云原生部署**(规划中):K8s StatefulSet + Headless Service 部署成真实网络集群。
@@ -93,14 +94,14 @@ docs/                 规划、技术文档与方向分析
 - **GC 实验**:GOGC/sync.Pool/arena 对 P99 毛刺的影响;
 - 每份报告含:环境记录 + 单一变量声明 + 原始数据 + 诚实结论(允许"我方落后",必须定位原因)。
 
-> 当前状态:单机 LSM 引擎已落地(WAL / MemTable / SSTable / 分层 compaction / Bloom / 块缓存 / 崩溃恢复 / 快照 / TTL / CAS)。工程骨架已按分层建立,RESP 协议层、Raft、分片与应用层为占位包,随里程碑补齐;压测报告放 `bench/` 目录。
+> 当前状态:单机 LSM 引擎与 RESP 服务已落地(WAL / MemTable / SSTable / 分层 compaction / Bloom / 块缓存 / 崩溃恢复 / 快照 / TTL / CAS)。首份基线报告见 [`bench/reports/M1a-20261210-resp-baseline.md`](bench/reports/M1a-20261210-resp-baseline.md),首份对比(bbolt/Badger)见 [`bench/reports/M1a-20261210-engine-compare.md`](bench/reports/M1a-20261210-engine-compare.md),M1b 放大与停顿见 [`bench/reports/M1b-20261210-amplification.md`](bench/reports/M1b-20261210-amplification.md);Raft、分片与应用层仍为占位包,随里程碑补齐。
 
 ## 里程碑
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
-| M1a | 最简 LSM + RESP + 首份压测报告 | 引擎完成;RESP/报告待补 |
-| M1b | 完整 LSM(compaction/Bloom/块缓存) | 核心完成;调优/对比待补 |
+| M1a | 最简 LSM + RESP + 首份压测报告 | 引擎 + RESP + loadgen + 基线/对比(bbolt/Badger)报告完成;Redis 对比待补 |
+| M1b | 完整 LSM(compaction/Bloom/块缓存) | 可观测性完成(读/写放大/停顿);group commit/并发调优待补 |
 | M2 | 并发优化 + GC 实验报告 | 计划中 |
 | M2.5 | 业务应用模块(秒杀/排行榜/分布式锁) | 计划中 |
 | M3 | Raft 完整实现 + 故障注入 | 计划中 |
@@ -133,17 +134,37 @@ docs/                 规划、技术文档与方向分析
 git clone https://github.com/<your-name>/shalekv.git
 cd shalekv
 
-# 构建单机引擎 CLI
+# 构建
 go build -o shalekv ./cmd/shalekv
+go build -o shalekv-bench ./cmd/shalekv-bench
 
-# 一次性命令
+# 启动 RESP 服务（另开终端用 redis-cli 或任意 RESP 客户端）
+./shalekv -dir ./data -addr 127.0.0.1:6379 serve
+redis-cli -p 6379 SET hello world
+redis-cli -p 6379 GET hello
+redis-cli -p 6379 TTL hello
+
+# 引擎 CLI 一次性命令
 ./shalekv -dir ./data put hello world
 ./shalekv -dir ./data get hello
 ./shalekv -dir ./data scan
+# 引擎统计：读写放大、Bloom/缓存命中、flush/compaction 停顿、写 stall
 ./shalekv -dir ./data stats
 
 # 交互式 shell（put/get/del/scan/cas/putttl/flush/compact/stats）
 ./shalekv -dir ./data
+
+# 压测（需服务已启动）
+./shalekv-bench -addr 127.0.0.1:6379 -keys 100000 -concurrency 16 -duration 5s -read-ratio 0.5
+
+# 嵌入式引擎对比（独立 module，对照组 bbolt/Badger）
+cd bench/compare && go run . -keys 100000 -ops 100000 -sync-ops 3000 -sync both -json
+
+# 读/写放大与维护停顿（直接调用引擎）
+go run ./bench/amplification -keys 100000 -value-size 16 -gets 1000 -memtable-mb 1 -flush -compact
+
+# 崩溃恢复验证（kill -9 后重启并逐 key 校验）
+KEYS=2000 SYNC=interval ./scripts/crash-test.sh
 
 # 测试与短基准
 go test ./...
@@ -154,7 +175,7 @@ go test ./internal/storage/lsm -bench=. -run '^$'
 make build && make test
 ```
 
-> 当前 `cmd/shalekv` 通过 `internal/storage` 门面操作单机 LSM 引擎;RESP 兼容层、Raft 与分片尚未接入。
+> 当前 `cmd/shalekv` 通过 `internal/storage` 门面操作单机 LSM 引擎;RESP 兼容层已接入,Raft 与分片尚未接入。
 
 ## 诚实声明
 

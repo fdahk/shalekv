@@ -2,11 +2,11 @@
 
 计划中的脚本(均为可复跑、无交互):
 
-| 脚本 | 用途 | 里程碑 |
-|---|---|---|
-| `dev-cluster.sh` | 启动 3 个本地进程,端口隔离模拟 3 节点 | M3 |
-| `crash-test.sh` | 循环 kill -9/重启并触发一致性校验 | M3 |
-| `bench-run.sh` | 固定环境跑一组负载并归档到 `bench/reports/` | M1a |
+| 脚本 | 用途 | 里程碑 | 状态 |
+|---|---|---|---|
+| `dev-cluster.sh` | 启动 3 个本地进程,端口隔离模拟 3 节点 | M3 | 待补 |
+| `crash-test.sh` | 写入 ack 后 kill -9,重启并逐 key 校验 | M1a/M3 | 已可用 |
+| `bench-run.sh` | 固定环境跑一组负载并归档到 `bench/reports/` | M1a | 见报告内 `commands.sh` |
 
 约定:
 
@@ -14,4 +14,4 @@
 - 输出目录统一放 `bench/reports/<实验名>/`;
 - 不把交互式步骤藏进脚本。
 
-当前状态:占位,尚无脚本。
+当前状态:`crash-test.sh` 已实测(`KEYS=2000 SYNC=interval` 与 `KEYS=200 SYNC=always` 均 100% 恢复);其余脚本待补。

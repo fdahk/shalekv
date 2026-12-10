@@ -5,8 +5,8 @@ import (
 	"fmt"
 )
 
-// mergeIter merges several sorted internal iterators. Duplicate keys may be
-// emitted; the user iterator and compaction grouping handle that.
+// mergeIter 合并多个有序的内部迭代器。重复 key 会原样输出，由用户迭代器
+// 与 compaction 的分组逻辑负责去重。
 type mergeIter struct {
 	iters []InternalIterator
 	heap  iterHeap

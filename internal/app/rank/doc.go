@@ -1,13 +1,13 @@
-// Package rank implements the leaderboard application (M2.5).
+// Package rank 实现排行榜应用（M2.5）。
 //
-// Design: a score-bucket key plus ordered scan builds a sorted index without a
-// Redis ZSet. Updates write the member score and adjust bucket counters under
-// CAS; TopN queries walk buckets from high to low.
+// 设计：用“分数桶 key + 有序遍历”构造排序索引，不引入 Redis ZSet。
+// 更新时写成员分数并调整桶计数，用 CAS 保证并发安全；TopN 从高到低
+// 遍历桶，再在桶内取前 N 个成员。
 //
-// Planned API:
+// 计划 API：
 //   - New(engine, Config) (*Service, error)
 //   - Update(member string, score int64) error
 //   - Top(n int) ([]Entry, error)
 //
-// Status: placeholder.
+// 状态：占位。
 package rank

@@ -20,8 +20,7 @@ func (db *DB) pickCompaction() *compaction {
 	bestScore := 0.0
 	for level := 0; level < len(levels); level++ {
 		if level == len(levels)-1 {
-			// The last level has nowhere to go; compacting it would not
-			// reduce its score, so skip it.
+			// 最后一层没有更低层可去，合并它不会降低分数，直接跳过。
 			continue
 		}
 		var score float64
@@ -91,10 +90,22 @@ func (db *DB) hasKeyBelow(key []byte, outputLevel int) bool {
 	return false
 }
 
-func (db *DB) runCompactionLocked(c *compaction) error {
+// runCompactionLocked 执行一次 leveled compaction。
+//
+// compaction 停顿埋点覆盖整个函数（读输入 SST、merge、写输出 SST、提交
+// manifest）。它运行在后台 compactLoop 中，与写路径争抢磁盘和 CPU，是写
+// P999 抖动的重要来源；另外 sstWriteBytes 会累计所有输出文件，包括后续因
+// manifest 失败而删除的文件——物理写入已经发生。
+func (db *DB) runCompactionLocked(c *compaction) (err error) {
 	if c == nil || len(c.inputs[0]) == 0 {
 		return nil
 	}
+	start := time.Now()
+	defer func() {
+		d := time.Since(start)
+		db.compactionNanos.Add(uint64(d))
+		db.recordPause(d)
+	}()
 
 	var iters []InternalIterator
 	for _, files := range c.inputs {
@@ -126,6 +137,9 @@ func (db *DB) runCompactionLocked(c *compaction) error {
 		if err != nil {
 			return err
 		}
+		// 输出文件一定已经落盘（finish 内部会 Sync），无论后续 manifest 是否
+		// 提交成功，写放大都应该计入这些字节。
+		db.sstWriteBytes.Add(uint64(meta.Size))
 		outputs = append(outputs, meta)
 		currentSize = 0
 		return nil
@@ -157,9 +171,8 @@ func (db *DB) runCompactionLocked(c *compaction) error {
 			continue
 		}
 
-		// Keep the newest version, all versions newer than the oldest
-		// snapshot, and the first version visible to that snapshot. Older
-		// versions cannot be seen by any live snapshot.
+		// 保留最新版本、所有比最老快照更新的版本，以及最老快照可见的第一个
+		// 版本；再老的版本不会被任何存活快照看到，可以安全丢弃。
 		kept := make([]kvEntry, 0, len(group))
 		for _, e := range group {
 			kept = append(kept, e)
@@ -172,10 +185,9 @@ func (db *DB) runCompactionLocked(c *compaction) error {
 		expiredTTL := newestKind == kindPutTTL && isExpired(newestKind, newest.value, now)
 		if (newestKind == kindDelete || expiredTTL) &&
 			db.canDropShadow(newestKind, seqNum(newest.key), uk, c.outputLevel, oldest) {
-			// A tombstone or expired TTL entry can only be removed when no
-			// lower level can contain an older value and no live snapshot
-			// needs the older version. Otherwise it must stay to shadow
-			// lower-level data.
+			// 墓碑或过期 TTL 只有在“下层不可能有更老的值，且没有快照需要
+			// 旧版本”时才能删除；否则必须保留，用来遮挡下层数据，防止
+			// 已删除的 key 复活。
 			continue
 		}
 
@@ -196,8 +208,8 @@ func (db *DB) runCompactionLocked(c *compaction) error {
 			}
 			currentSize += int64(len(e.key) + len(e.value) + 10)
 		}
-		// Only split between user keys. Splitting a key's versions across two
-		// files would make files in the same level overlap.
+		// 只能在 user key 边界切文件：如果把同一个 key 的多个版本拆到两个
+		// 文件，同层文件就会出现 key range 重叠，破坏 L1+ 的二分查找前提。
 		if currentSize >= db.opts.TargetFileSize {
 			if err := finishWriter(); err != nil {
 				cleanup()

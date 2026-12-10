@@ -17,22 +17,22 @@ func (op batchOp) rawValue() []byte {
 	return encodeKindValue(op.kind, op.value, op.expireAt)
 }
 
-// Batch is an atomic group of writes.
+// Batch 是一组原子写入。
 type Batch struct {
 	ops []batchOp
 }
 
-// Put adds an insert/overwrite to the batch.
+// Put 向 batch 追加一条插入/覆盖写。
 func (b *Batch) Put(key, value []byte) {
 	b.ops = append(b.ops, batchOp{kind: kindPut, key: cloneBytes(key), value: cloneBytes(value)})
 }
 
-// Delete adds a tombstone to the batch.
+// Delete 向 batch 追加一条墓碑。
 func (b *Batch) Delete(key []byte) {
 	b.ops = append(b.ops, batchOp{kind: kindDelete, key: cloneBytes(key)})
 }
 
-// PutWithTTL adds an insert that expires after ttl.
+// PutWithTTL 向 batch 追加一条带 TTL 的插入。
 func (b *Batch) PutWithTTL(key, value []byte, ttl time.Duration) {
 	b.ops = append(b.ops, batchOp{
 		kind:     kindPutTTL,
@@ -42,7 +42,7 @@ func (b *Batch) PutWithTTL(key, value []byte, ttl time.Duration) {
 	})
 }
 
-// Len returns the number of operations in the batch.
+// Len 返回 batch 中的操作数。
 func (b *Batch) Len() int {
 	return len(b.ops)
 }
@@ -51,8 +51,8 @@ func appendU32(dst []byte, v uint32) []byte {
 	return binary.BigEndian.AppendUint32(dst, v)
 }
 
-// encodeBatch serializes a batch. Sequence numbers are implicit: the first op
-// gets baseSeq, the next baseSeq+1, and so on.
+// encodeBatch 序列化一个 batch。序列号是隐式的：第一条 op 用 baseSeq，
+// 第二条用 baseSeq+1，依此类推。
 func encodeBatch(baseSeq uint64, ops []batchOp) []byte {
 	size := 12
 	for _, op := range ops {
@@ -79,8 +79,8 @@ func decodeBatch(payload []byte) (uint64, []batchOp, error) {
 	seq := binary.BigEndian.Uint64(payload[:8])
 	count := binary.BigEndian.Uint32(payload[8:12])
 	payload = payload[12:]
-	// Each op needs at least 9 bytes of header. Reject absurd counts before
-	// allocating, so a corrupt WAL cannot trigger a huge allocation.
+	// 每条 op 至少有 9 字节头。先拒绝不可能的条数再分配内存，
+	// 避免损坏的 WAL 触发巨额分配。
 	if uint64(count) > uint64(len(payload))/9 {
 		return 0, nil, fmt.Errorf("%w: batch count exceeds payload", ErrCorruption)
 	}

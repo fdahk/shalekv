@@ -10,8 +10,10 @@
 
 | 路径 | 内容 | 状态 |
 |---|---|---|
-| `loadgen/` | 自研 load generator:均匀/Zipf 负载、读写比例、延迟分位、错误计数 | 占位(M1a) |
-| `reports/` | 实验报告与原始数据(CSV/JSON),按里程碑归档 | 待建 |
+| `loadgen/` | 自研 load generator:均匀/Zipf 负载、读写比例、延迟分位、错误计数 | 已可用(M1a) |
+| `compare/` | 独立 module:自研引擎 vs bbolt/Badger 的嵌入式 API 对比 | 已可用 |
+| `amplification/` | 直接调用引擎,测读/写放大、flush/compaction 停顿与写 stall | 已可用(M1b) |
+| `reports/` | 实验报告与原始数据(JSON),按里程碑归档 | 已建立 |
 
 ## 报告约定
 
@@ -23,4 +25,6 @@
 
 | 里程碑 | 报告 | 日期 | 结论摘要 |
 |---|---|---|---|
-| — | 待补 | — | — |
+| M1a | [RESP 基线](reports/M1a-20261210-resp-baseline.md) | 2026-12-10 | 写 74.6k ops/s、P99 683µs；kill -9 零丢失 |
+| M1a | [LSM vs bbolt vs Badger](reports/M1a-20261210-engine-compare.md) | 2026-12-10 | LSM 写 1.28× Badger、4.20× bbolt；bbolt 热读最快；msync/fsync 不可横比 |
+| M1b | [放大与停顿](reports/M1b-20261210-amplification.md) | 2026-12-10 | 写放大 4.53、读放大 5.02（纯 block 1.02）；单次维护停顿 21.25ms |

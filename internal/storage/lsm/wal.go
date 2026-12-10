@@ -66,8 +66,8 @@ func (w *wal) close() error {
 	return w.f.Close()
 }
 
-// replayWAL reads complete records from path and calls fn for each payload.
-// A torn tail is truncated. Corruption before the final record is an error.
+// replayWAL 从 path 读取完整记录，并对每个 payload 调用 fn。
+// 末尾写了一半的记录会被截断；如果最后一条记录之前就损坏，则报错。
 func replayWAL(path string, fn func([]byte) error) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -123,7 +123,7 @@ func replayWAL(path string, fn func([]byte) error) (int64, error) {
 	return offset, nil
 }
 
-// readWALPayloads is a small helper used by tests and recovery diagnostics.
+// readWALPayloads 是测试与恢复诊断用的小工具。
 func readWALPayloads(path string) ([][]byte, error) {
 	var out [][]byte
 	_, err := replayWAL(path, func(p []byte) error {

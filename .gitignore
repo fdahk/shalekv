@@ -1,12 +1,13 @@
-# build outputs
+# 构建产物
 /bin/
 /shalekv
+/bench/compare/compare
 *.test
 *.prof
 coverage.out
 
-# local engine data
+# 本地引擎数据
 /data/
 
-# macOS
+# macOS 系统文件
 .DS_Store

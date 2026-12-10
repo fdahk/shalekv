@@ -38,8 +38,8 @@ func mustOpen(t *testing.T, opts Options) *DB {
 	return db
 }
 
-// crashCloseForTest simulates a crash: it stops background work, flushes the
-// WAL to the OS, and closes files without flushing the memtable.
+// crashCloseForTest 模拟崩溃：停止后台任务，把 WAL 交给操作系统，
+// 然后关闭文件但不 flush memtable。
 func (db *DB) crashCloseForTest() {
 	if db.closed.Swap(true) {
 		return
@@ -271,7 +271,7 @@ func TestSnapshotIsolation(t *testing.T) {
 	}
 	it.Close()
 
-	// Compaction must not remove versions the snapshot still needs.
+	// compaction 不能删除快照仍然需要的版本。
 	if err := db.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -474,12 +474,12 @@ func TestSSTableRoundTrip(t *testing.T) {
 
 	for i := 0; i < n; i++ {
 		key := []byte(fmt.Sprintf("key-%04d", i))
-		ik, _, found, err := tbl.get(lookupInternalKey(key, uint64(i+1)), uint64(i+1))
+		ik, _, found, err := tbl.get(lookupInternalKey(key, uint64(i+1)), uint64(i+1), nil)
 		if err != nil || !found || !bytes.Equal(userKey(ik), key) {
 			t.Fatalf("get %s: found=%v err=%v", key, found, err)
 		}
 	}
-	if _, _, found, err := tbl.get(lookupInternalKey([]byte("missing"), 1000), 1000); err != nil || found {
+	if _, _, found, err := tbl.get(lookupInternalKey([]byte("missing"), 1000), 1000, nil); err != nil || found {
 		t.Fatalf("missing key: found=%v err=%v", found, err)
 	}
 
@@ -774,7 +774,7 @@ func TestCorruptWALMidRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Flip a byte in the first payload (after the 8-byte header).
+	// 翻转第一个 payload 中的一个字节（跳过 8 字节头）。
 	if _, err := f.WriteAt([]byte{0xff}, 12); err != nil {
 		t.Fatal(err)
 	}
@@ -798,8 +798,8 @@ func TestCloseWithSnapshot(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// The snapshot may still read from its pinned memtable; the important
-	// property is that Close did not deadlock and Close is idempotent.
+	// 快照可能仍然从它 pin 住的 memtable 读取；这里重要的是 Close 没有
+	// 死锁，并且 Close 是幂等的。
 	_, _ = snap.Get([]byte("k"))
 	snap.Close()
 }

@@ -2,10 +2,9 @@ package lsm
 
 import "sync"
 
-// memTable is a mutable, ordered write buffer. Writers are serialized by the
-// DB write mutex; the RWMutex here protects readers from concurrent inserts.
-// An iterator holds the read lock until Close, so a long scan of the active
-// memtable delays the next rotation.
+// memTable 是可写的有序写缓冲。写线程由 DB 的写互斥锁串行化，这里的
+// RWMutex 只保护读者不受并发插入影响。迭代器会一直持有读锁直到 Close，
+// 因此对活跃 memtable 的长扫描会推迟下一次 rotation。
 type memTable struct {
 	mu        sync.RWMutex
 	sk        *skiplist
@@ -22,8 +21,8 @@ func (m *memTable) put(ik, value []byte) {
 	m.mu.Unlock()
 }
 
-// get returns the first entry >= lookup. The caller decides whether the
-// returned entry is visible and whether it is a tombstone.
+// get 返回第一个 >= lookup 的条目。调用方负责判断该条目是否可见、
+// 以及它是不是墓碑。
 func (m *memTable) get(lookup []byte) ([]byte, []byte, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

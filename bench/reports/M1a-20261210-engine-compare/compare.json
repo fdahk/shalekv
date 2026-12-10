@@ -1,0 +1,146 @@
+[
+  {
+    "engine": "lsm",
+    "sync": false,
+    "preload_ms": 358.697,
+    "write": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 250196.5606729787,
+      "p50_us": 2,
+      "p99_us": 7,
+      "p999_us": 61,
+      "misses": 0
+    },
+    "read": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 513289.2749088865,
+      "p50_us": 1,
+      "p99_us": 6,
+      "p999_us": 32,
+      "misses": 0
+    },
+    "disk_bytes": 16876808,
+    "disk_note": "sum of logical file sizes; sparse/preallocated files may overstate usage",
+    "engine_note": "memtable 4MiB, block cache 8MiB, sync=never|always"
+  },
+  {
+    "engine": "lsm",
+    "sync": true,
+    "preload_ms": 340.497,
+    "write": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 321.9582560245291,
+      "p50_us": 3007,
+      "p99_us": 5030,
+      "p999_us": 7388,
+      "misses": 0
+    },
+    "read": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 88070.05397402614,
+      "p50_us": 4,
+      "p99_us": 168,
+      "p999_us": 279,
+      "misses": 0
+    },
+    "disk_bytes": 12841917,
+    "disk_note": "sum of logical file sizes; sparse/preallocated files may overstate usage",
+    "engine_note": "memtable 4MiB, block cache 8MiB, sync=never|always"
+  },
+  {
+    "engine": "bbolt",
+    "sync": false,
+    "preload_ms": 1556.403,
+    "write": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 59599.2294396554,
+      "p50_us": 14,
+      "p99_us": 66,
+      "p999_us": 112,
+      "misses": 0
+    },
+    "read": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 1753455.4030536427,
+      "p50_us": 0,
+      "p99_us": 0,
+      "p999_us": 3,
+      "misses": 0
+    },
+    "disk_bytes": 26247168,
+    "disk_note": "sum of logical file sizes; sparse/preallocated files may overstate usage",
+    "engine_note": "single-writer B+tree, one transaction per op, NoSync=!sync"
+  },
+  {
+    "engine": "bbolt",
+    "sync": true,
+    "preload_ms": 1524.86,
+    "write": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 151.45459644884912,
+      "p50_us": 6194,
+      "p99_us": 9003,
+      "p999_us": 15265,
+      "misses": 0
+    },
+    "read": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 307010.0840532208,
+      "p50_us": 2,
+      "p99_us": 11,
+      "p999_us": 67,
+      "misses": 0
+    },
+    "disk_bytes": 26247168,
+    "disk_note": "sum of logical file sizes; sparse/preallocated files may overstate usage",
+    "engine_note": "single-writer B+tree, one transaction per op, NoSync=!sync"
+  },
+  {
+    "engine": "badger",
+    "sync": false,
+    "preload_ms": 495.81,
+    "write": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 195387.48758068282,
+      "p50_us": 4,
+      "p99_us": 13,
+      "p999_us": 19,
+      "misses": 0
+    },
+    "read": {
+      "ops": 100000,
+      "throughput_ops_per_sec": 319910.3820970575,
+      "p50_us": 2,
+      "p99_us": 9,
+      "p999_us": 15,
+      "misses": 0
+    },
+    "disk_bytes": 25900446,
+    "disk_note": "sum of logical file sizes; Badger value-log preallocation may overstate usage",
+    "engine_note": "Badger default-ish: memtable 4MiB, vlog 16MiB, value threshold 64KiB (100B values stay in LSM), conflicts off, compression none"
+  },
+  {
+    "engine": "badger",
+    "sync": true,
+    "preload_ms": 480.877,
+    "write": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 39834.421587600875,
+      "p50_us": 24,
+      "p99_us": 35,
+      "p999_us": 41,
+      "misses": 0
+    },
+    "read": {
+      "ops": 3000,
+      "throughput_ops_per_sec": 412529.4546030587,
+      "p50_us": 2,
+      "p99_us": 9,
+      "p999_us": 13,
+      "misses": 0
+    },
+    "disk_bytes": 13823209,
+    "disk_note": "sum of logical file sizes; Badger value-log preallocation may overstate usage",
+    "engine_note": "Badger default-ish: memtable 4MiB, vlog 16MiB, value threshold 64KiB (100B values stay in LSM), conflicts off, compression none"
+  }
+]

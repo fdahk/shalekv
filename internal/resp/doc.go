@@ -1,15 +1,14 @@
-// Package resp implements the Redis Serialization Protocol (RESP) subset used
-// by shalekv.
+// Package resp 实现 shalekv 使用的 Redis RESP2 协议子集。
 //
-// The package is intentionally transport-free: it turns bytes into commands
-// and replies back into bytes. Connection lifecycle, pipelining and
-// half/sticky packet handling belong to internal/server.
+// 本包不负责网络：只把字节解析成命令、把回复编码成字节。连接生命周期、
+// 流水线、半包/粘包处理属于 internal/server。
 //
-// Planned for M1a:
-//   - DecodeCommand: arrays of bulk strings (inline commands optional)
-//   - Encode: simple string, error, integer, bulk string and array replies
-//   - table-driven tests including malformed and truncated input
+// 支持：
+//   - 请求：bulk string 数组 + inline 命令
+//   - 回复：simple string、error、integer、bulk string、array
+//   - null bulk string 与 null array
+//   - 对不可信输入做行/块/数组长度上限，避免一次请求打爆内存
 //
-// Status: placeholder. The exported surface below fixes the package boundary;
-// the parser and encoder are implemented in M1a.
+// bulk payload 按长度读取而不是按分隔符，因此二进制 key/value 安全。
+// inline 命令按空白切分、不支持引号，只用于 nc/telnet 手工测试。
 package resp

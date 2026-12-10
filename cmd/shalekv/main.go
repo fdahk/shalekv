@@ -17,6 +17,7 @@ func main() {
 	memMB := flag.Int("memtable", 4, "memtable size in MiB")
 	cacheMB := flag.Int("cache", 8, "block cache size in MiB")
 	syncMode := flag.String("sync", "interval", "WAL sync mode: always|interval|never")
+	addr := flag.String("addr", "127.0.0.1:6379", "RESP listen address for the serve command")
 	flag.Parse()
 
 	opts := storage.Options{
@@ -38,6 +39,17 @@ func main() {
 	}()
 
 	args := flag.Args()
+	if len(args) > 0 && strings.EqualFold(args[0], "serve") {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: shalekv [flags] serve")
+			os.Exit(2)
+		}
+		if err := serve(db, *addr); err != nil {
+			fmt.Fprintln(os.Stderr, "serve:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(args) > 0 {
 		if err := run(db, args); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -193,7 +205,8 @@ func repl(db *storage.Engine) {
 		if rest != "" {
 			args = append(args, strings.Fields(rest)...)
 		}
-		// Preserve spaces in the value for put/putttl.
+		// put/putttl 的 value 可能包含空格，这里只按第一个空格切分，
+		// 与 run() 里的 strings.Join(rest[1:], " ") 对应。
 		if strings.EqualFold(cmd, "put") {
 			fields := strings.SplitN(rest, " ", 2)
 			if len(fields) < 2 {
@@ -218,6 +231,7 @@ func splitCommand(line string) (cmd, rest string) {
 
 func printHelp() {
 	fmt.Println(`commands:
+  serve                      start the RESP server on -addr
   put <key> <value>          insert/overwrite
   putttl <key> <value> <dur> insert with TTL, e.g. 30s
   get <key>                  read

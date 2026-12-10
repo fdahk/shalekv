@@ -1,18 +1,18 @@
 package raft
 
-// EntryType classifies a Raft log entry.
+// EntryType 是 Raft 日志条目的类型。
 type EntryType uint8
 
 const (
-	// EntryNormal carries a state-machine command.
+	// EntryNormal 携带状态机命令。
 	EntryNormal EntryType = iota
-	// EntryConfChange carries a membership change.
+	// EntryConfChange 携带成员变更。
 	EntryConfChange
-	// EntryNoop is appended by a new leader to commit entries from old terms.
+	// EntryNoop 由新 leader 追加，用来间接提交旧 term 的日志。
 	EntryNoop
 )
 
-// LogEntry is one replicated log entry. Index is 1-based.
+// LogEntry 是一条复制日志，Index 从 1 开始。
 type LogEntry struct {
 	Term  uint64
 	Index uint64
@@ -20,8 +20,8 @@ type LogEntry struct {
 	Data  []byte
 }
 
-// LogStore is the persistence boundary for the Raft log. Implementations must
-// make Append and Truncate durable before returning.
+// LogStore 是 Raft 日志的持久化边界。实现必须在返回前保证 Append/Truncate
+// 已经持久化，否则崩溃后可能选出一个日志更旧的 leader。
 type LogStore interface {
 	FirstIndex() (uint64, error)
 	LastIndex() (uint64, error)

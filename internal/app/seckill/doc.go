@@ -1,13 +1,13 @@
-// Package seckill implements the flash-sale application (M2.5).
+// Package seckill 实现秒杀应用（M2.5）。
 //
-// Design: a self-built token bucket admits requests, then an atomic CAS on the
-// stock key performs the reservation. There is no read-modify-write window and
-// no external middleware. A request ID makes retries idempotent.
+// 设计：自研令牌桶做入口限流，然后对库存 key 执行原子 CAS 预扣。没有
+// “先查后减”的窗口，也不引入 Redis/MQ 等外部中间件；请求 ID 用于幂等，
+// 避免客户端重试导致重复扣减。
 //
-// Planned API:
+// 计划 API：
 //   - New(engine, Config) (*Service, error)
 //   - Reserve(userID, requestID string) (Result, error)
-//   - metrics: TPS, sold-out rate, oversell (must stay zero)
+//   - 指标：TPS、售罄率、超卖数（必须恒为 0）
 //
-// Status: placeholder.
+// 状态：占位。
 package seckill

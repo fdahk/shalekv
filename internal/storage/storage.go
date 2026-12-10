@@ -1,54 +1,52 @@
-// Package storage is the storage-kernel layer of shalekv.
+// Package storage 是 shalekv 的存储内核层。
 //
-// Upper layers (command, server, raft, app) depend on this package instead of
-// importing a concrete engine implementation. That keeps the LSM engine
-// replaceable by a replicated state machine later without touching call sites.
+// 上层（command/server/raft/app）只依赖这个包，不直接 import 具体引擎实现。
+// 这样以后在 LSM 外面套一层 Raft 状态机时，不需要改所有调用点。
 //
-// The single-node engine lives in internal/storage/lsm; the aliases below are
-// the stable facade used by the rest of the repository.
+// 单机引擎实现位于 internal/storage/lsm；下面的别名是对外稳定门面。
 package storage
 
 import "shalekv/internal/storage/lsm"
 
-// Engine is the local KV engine.
+// Engine 是本地 KV 引擎。
 type Engine = lsm.DB
 
-// Options configures an engine instance.
+// Options 配置一个引擎实例。
 type Options = lsm.Options
 
-// SyncMode controls when the WAL is fsynced.
+// SyncMode 控制 WAL 何时执行 fsync。
 type SyncMode = lsm.SyncMode
 
-// Stats is a point-in-time snapshot of engine statistics.
+// Stats 是某一时刻的引擎统计快照。
 type Stats = lsm.Stats
 
-// Iterator walks an ordered key range. Callers must close it.
+// Iterator 遍历有序 key 区间；调用方必须 Close。
 type Iterator = lsm.Iterator
 
-// Snapshot is a consistent read view pinned at a sequence number.
+// Snapshot 是固定在某个序列号上的一致性读视图。
 type Snapshot = lsm.Snapshot
 
 const (
-	// SyncAlways fsyncs the WAL before a write returns.
+	// SyncAlways：写返回前先 fsync WAL。
 	SyncAlways = lsm.SyncAlways
-	// SyncInterval fsyncs the WAL periodically in the background.
+	// SyncInterval：后台按间隔 fsync。
 	SyncInterval = lsm.SyncInterval
-	// SyncNever leaves fsync to the operating system.
+	// SyncNever：交给操作系统调度。
 	SyncNever = lsm.SyncNever
 )
 
 var (
-	// ErrNotFound is returned when a key does not exist or is expired.
+	// ErrNotFound：key 不存在或已过期。
 	ErrNotFound = lsm.ErrNotFound
-	// ErrClosed is returned after the engine has been closed.
+	// ErrClosed：引擎已经关闭。
 	ErrClosed = lsm.ErrClosed
-	// ErrLocked is returned when another process holds the engine lock.
+	// ErrLocked：另一个进程持有引擎目录锁。
 	ErrLocked = lsm.ErrLocked
-	// ErrCorruption marks an unrecoverable on-disk inconsistency.
+	// ErrCorruption：磁盘数据出现不可恢复的不一致。
 	ErrCorruption = lsm.ErrCorruption
 )
 
-// Open opens (or creates) the engine in the directory configured in opts.
+// Open 打开（或创建）opts 指定的引擎目录。
 func Open(opts Options) (*Engine, error) {
 	return lsm.Open(opts)
 }
