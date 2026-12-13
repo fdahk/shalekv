@@ -104,6 +104,56 @@ func BenchmarkEncodeBlockReuse(b *testing.B) {
 	}
 }
 
+// BenchmarkIteratorScanAllocs 测全量扫描分配。迭代器会保留当前 block 的
+// entries，不能用池；这里观察 decodeBlock 的容量预估效果。
+func BenchmarkIteratorScanAllocs(b *testing.B) {
+	opts := Options{
+		Dir:            b.TempDir(),
+		MemTableSize:   4 << 20,
+		BlockCacheSize: 8 << 20,
+		SyncMode:       SyncNever,
+	}
+	db, err := Open(opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	const keys = 10000
+	value := bytes.Repeat([]byte("v"), 100)
+	for i := 0; i < keys; i++ {
+		key := fmt.Appendf(nil, "scan:%08d", i)
+		if err := db.Put(key, value); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := db.Flush(); err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Compact(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		it, err := db.NewIterator(nil, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for ; it.Valid(); it.Next() {
+			n++
+		}
+		if err := it.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if n != keys {
+			b.Fatalf("scanned %d keys, want %d", n, keys)
+		}
+	}
+}
+
 // BenchmarkGetPointAllocs 测点查热路径分配。数据先 Flush 到 SST，避免 memtable
 // 命中；block cache 设 8MiB，尽量让后续 Get 走缓存，只观察解码/返回拷贝。
 func BenchmarkGetPointAllocs(b *testing.B) {

@@ -47,7 +47,18 @@ func encodeBlockTo(dst []byte, entries []kvEntry) []byte {
 }
 
 func decodeBlock(data []byte) ([]kvEntry, error) {
-	return decodeBlockTo(nil, data)
+	if len(data) == 0 {
+		return nil, nil
+	}
+	// 迭代器会把 entries 保留到下一次换块，不能用池；但可以按 data 长度
+	// 预估容量，避免 append 反复扩容。除数 64 是经验值：典型 entry
+	// （internal key + value + 长度前缀）在几十字节量级。
+	hint := len(data) / 64
+	if hint < 8 {
+		hint = 8
+	}
+	entries := make([]kvEntry, 0, hint)
+	return decodeBlockTo(entries, data)
 }
 
 // decodeBlockTo 把 data 解码到 dst 中，容量足够时复用 dst。
