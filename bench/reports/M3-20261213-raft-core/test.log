@@ -1,0 +1,16 @@
+=== RUN   TestRaftElection
+--- PASS: TestRaftElection (0.08s)
+=== RUN   TestRaftReplication
+--- PASS: TestRaftReplication (0.10s)
+=== RUN   TestRaftLeaderFailover
+--- PASS: TestRaftLeaderFailover (0.22s)
+=== RUN   TestRaftLaggingFollowerCatchesUp
+--- PASS: TestRaftLaggingFollowerCatchesUp (0.12s)
+=== RUN   TestRaftRejectProposalOnFollower
+--- PASS: TestRaftRejectProposalOnFollower (0.08s)
+=== RUN   TestRaftSingleNodeRestart
+--- PASS: TestRaftSingleNodeRestart (0.03s)
+=== RUN   TestRaftMessageAfterStop
+--- PASS: TestRaftMessageAfterStop (0.00s)
+PASS
+ok  	shalekv/internal/raft	1.771s

@@ -1,0 +1,575 @@
+package raft
+
+import (
+	"errors"
+	"sync"
+)
+
+var (
+	// ErrNotLeader 表示当前节点不是 leader，不能处理客户端写。
+	ErrNotLeader = errors.New("raft: not leader")
+	// ErrStopped 表示节点已经停止。
+	ErrStopped = errors.New("raft: stopped")
+)
+
+// StateMachine 是 Raft 之下的确定性状态机。
+//
+// 契约：Apply 必须按日志顺序执行；不能调用回 Raft 的 Step/Propose，
+// 否则会和 Raft 的锁形成环。
+type StateMachine interface {
+	Apply(entries []LogEntry)
+}
+
+// Raft 是单个 Raft 组的核心状态机。
+//
+// 设计边界：
+//   - 只实现选举、日志复制、commit/apply；快照、成员变更、ReadIndex 后置；
+//   - 消息通过 ReadMessages 取出，由驱动方负责网络发送；测试用内存网络泵；
+//   - 持久化通过 Storage，Append/SaveHardState 返回即已 fsync。
+//
+// 并发：所有公开方法内部加锁；StateMachine.Apply 在锁内执行，必须很快且不可重入。
+type Raft struct {
+	mu        sync.Mutex
+	cfg       Config
+	storage   Storage
+	sm        StateMachine
+	state     State
+	term      uint64
+	votedFor  uint64
+	commit    uint64
+	applied   uint64
+	leader    uint64
+	heartbeat int
+	election  int
+	timeout   int
+	votes     map[uint64]bool
+	progress  map[uint64]*Progress
+	outbox    []Message
+	stopped   bool
+	err       error
+}
+
+var _ StateMachine = (*noopStateMachine)(nil)
+
+type noopStateMachine struct{}
+
+func (noopStateMachine) Apply([]LogEntry) {}
+
+// NewRaft 从 storage 恢复 HardState 与日志，创建 follower 节点。
+// commit 之前的日志会在启动时重放给状态机；状态机需要保证重放幂等。
+func NewRaft(cfg Config, storage Storage, sm StateMachine) (*Raft, error) {
+	if storage == nil {
+		return nil, errors.New("raft: nil storage")
+	}
+	if cfg.ID == 0 {
+		return nil, errors.New("raft: node ID must be non-zero")
+	}
+	if cfg.ElectionTick <= 0 {
+		cfg.ElectionTick = 10
+	}
+	if cfg.HeartbeatTick <= 0 || cfg.HeartbeatTick > cfg.ElectionTick {
+		cfg.HeartbeatTick = 1
+	}
+	cfg.Peers = normalizePeers(cfg.ID, cfg.Peers)
+	if sm == nil {
+		sm = noopStateMachine{}
+	}
+
+	hs, err := storage.LoadHardState()
+	if err != nil {
+		return nil, err
+	}
+	r := &Raft{
+		cfg:      cfg,
+		storage:  storage,
+		sm:       sm,
+		state:    Follower,
+		term:     hs.Term,
+		votedFor: hs.VotedFor,
+		commit:   hs.Commit,
+	}
+	r.resetElection()
+	if r.commit > 0 {
+		r.applyCommitted()
+	}
+	return r, nil
+}
+
+func normalizePeers(id uint64, peers []uint64) []uint64 {
+	seen := make(map[uint64]bool, len(peers)+1)
+	out := make([]uint64, 0, len(peers)+1)
+	for _, p := range peers {
+		if p != 0 && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if !seen[id] {
+		out = append(out, id)
+	}
+	return out
+}
+
+func (r *Raft) quorum() int { return len(r.cfg.Peers)/2 + 1 }
+
+// State 返回当前角色。
+func (r *Raft) State() State {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state
+}
+
+// Leader 返回当前已知 leader；0 表示未知。
+func (r *Raft) Leader() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.leader
+}
+
+// Term 返回当前任期。
+func (r *Raft) Term() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.term
+}
+
+// Commit 返回当前提交索引。
+func (r *Raft) Commit() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.commit
+}
+
+// Applied 返回已应用到状态机的索引。
+func (r *Raft) Applied() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.applied
+}
+
+// ReadMessages 取出并清空待发送消息。驱动方负责真正发送。
+func (r *Raft) ReadMessages() []Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.outbox
+	r.outbox = nil
+	return out
+}
+
+// Tick 推进逻辑时钟。Follower/Candidate 触发选举，Leader 触发心跳。
+func (r *Raft) Tick() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.err != nil {
+		return
+	}
+	if r.state == Leader {
+		r.heartbeat++
+		if r.heartbeat >= r.cfg.HeartbeatTick {
+			r.heartbeat = 0
+			for _, p := range r.cfg.Peers {
+				if p != r.cfg.ID {
+					r.sendAppend(p)
+				}
+			}
+		}
+		return
+	}
+	r.election++
+	if r.election >= r.timeout {
+		r.startElection()
+	}
+}
+
+// Step 处理一条 Raft 消息。
+func (r *Raft) Step(msg Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return ErrStopped
+	}
+	if r.err != nil {
+		return r.err
+	}
+	if msg.Term > r.term {
+		r.becomeFollower(msg.Term, 0)
+	}
+	switch msg.Type {
+	case MsgVote:
+		r.handleVote(msg)
+	case MsgVoteResp:
+		r.handleVoteResp(msg)
+	case MsgAppend, MsgHeartbeat:
+		r.handleAppend(msg)
+	case MsgAppendResp:
+		r.handleAppendResp(msg)
+	}
+	return r.err
+}
+
+// Propose 在 leader 上追加一条普通日志，返回日志索引。
+// 返回成功只代表已持久化并开始复制，不代表已提交/应用。
+func (r *Raft) Propose(data []byte) (uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return 0, ErrStopped
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.state != Leader {
+		return 0, ErrNotLeader
+	}
+	return r.appendEntry(EntryNormal, data)
+}
+
+// Stop 标记节点停止；Storage 由调用方关闭。
+func (r *Raft) Stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+}
+
+func (r *Raft) startElection() {
+	r.state = Candidate
+	r.term++
+	r.votedFor = r.cfg.ID
+	r.leader = 0
+	r.votes = map[uint64]bool{r.cfg.ID: true}
+	r.resetElection()
+	if err := r.persist(); err != nil {
+		r.err = err
+		return
+	}
+	last, lastTerm := r.lastLog()
+	for _, p := range r.cfg.Peers {
+		if p != r.cfg.ID {
+			r.send(Message{Type: MsgVote, To: p, Term: r.term, LogIndex: last, LogTerm: lastTerm})
+		}
+	}
+	if r.quorum() == 1 {
+		r.becomeLeader()
+	}
+}
+
+func (r *Raft) becomeLeader() {
+	r.state = Leader
+	r.leader = r.cfg.ID
+	r.heartbeat = 0
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return
+	}
+	r.progress = make(map[uint64]*Progress, len(r.cfg.Peers))
+	for _, p := range r.cfg.Peers {
+		if p == r.cfg.ID {
+			r.progress[p] = &Progress{Match: last, Next: last + 1, State: Replicate}
+		} else {
+			r.progress[p] = &Progress{Next: last + 1, State: Probe}
+		}
+	}
+	// 新 leader 追加 noop，用来间接提交之前 term 的日志。
+	if _, err := r.appendEntry(EntryNoop, nil); err != nil {
+		return
+	}
+}
+
+func (r *Raft) becomeFollower(term, leader uint64) {
+	if term > r.term {
+		r.term = term
+		r.votedFor = 0
+		if err := r.persist(); err != nil {
+			r.err = err
+		}
+	}
+	r.state = Follower
+	r.leader = leader
+	r.votes = nil
+	r.progress = nil
+	r.resetElection()
+}
+
+func (r *Raft) resetElection() {
+	r.election = 0
+	jitter := 0
+	if r.cfg.ElectionTick > 1 {
+		jitter = int(r.cfg.ID*17) % (r.cfg.ElectionTick/2 + 1)
+	}
+	r.timeout = r.cfg.ElectionTick + jitter
+}
+
+func (r *Raft) persist() error {
+	return r.storage.SaveHardState(HardState{Term: r.term, VotedFor: r.votedFor, Commit: r.commit})
+}
+
+func (r *Raft) lastLog() (uint64, uint64) {
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return 0, 0
+	}
+	if last == 0 {
+		return 0, 0
+	}
+	term, err := r.storage.Term(last)
+	if err != nil {
+		r.err = err
+		return 0, 0
+	}
+	return last, term
+}
+
+func (r *Raft) appendEntry(typ EntryType, data []byte) (uint64, error) {
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		return 0, err
+	}
+	e := LogEntry{Index: last + 1, Term: r.term, Type: typ, Data: data}
+	if err := r.storage.Append([]LogEntry{e}); err != nil {
+		r.err = err
+		return 0, err
+	}
+	if p := r.progress[r.cfg.ID]; p != nil {
+		p.Match = e.Index
+		p.Next = e.Index + 1
+	}
+	for _, p := range r.cfg.Peers {
+		if p != r.cfg.ID {
+			r.sendAppend(p)
+		}
+	}
+	// 单节点集群没有 follower 响应，自己就是 quorum；这里推进一次。
+	r.advanceCommit()
+	return e.Index, r.err
+}
+
+func (r *Raft) sendAppend(peer uint64) {
+	p := r.progress[peer]
+	if p == nil {
+		return
+	}
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return
+	}
+	if p.Next == 0 {
+		p.Next = 1
+	}
+	if p.Next > last+1 {
+		p.Next = last + 1
+	}
+	prev := p.Next - 1
+	prevTerm, err := r.storage.Term(prev)
+	if err != nil {
+		// 没有快照时 prev 一定在范围内；出错说明状态机/日志不一致。
+		r.err = err
+		return
+	}
+	entries, err := r.storage.Entries(p.Next, last+1)
+	if err != nil {
+		r.err = err
+		return
+	}
+	r.send(Message{
+		Type: MsgAppend, To: peer, Term: r.term,
+		LogIndex: prev, LogTerm: prevTerm,
+		Entries: entries, Commit: r.commit,
+	})
+}
+
+func (r *Raft) send(msg Message) {
+	msg.From = r.cfg.ID
+	r.outbox = append(r.outbox, msg)
+}
+
+func (r *Raft) handleVote(msg Message) {
+	if msg.Term < r.term {
+		r.send(Message{Type: MsgVoteResp, To: msg.From, Term: r.term})
+		return
+	}
+	lastIdx, lastTerm := r.lastLog()
+	upToDate := msg.LogTerm > lastTerm || (msg.LogTerm == lastTerm && msg.LogIndex >= lastIdx)
+	canVote := r.votedFor == 0 || r.votedFor == msg.From
+	if canVote && upToDate {
+		r.votedFor = msg.From
+		if err := r.persist(); err != nil {
+			r.err = err
+			return
+		}
+		r.resetElection()
+		r.send(Message{Type: MsgVoteResp, To: msg.From, Term: r.term, Success: true})
+		return
+	}
+	r.send(Message{Type: MsgVoteResp, To: msg.From, Term: r.term})
+}
+
+func (r *Raft) handleVoteResp(msg Message) {
+	if r.state != Candidate || msg.Term != r.term {
+		return
+	}
+	if msg.Success {
+		r.votes[msg.From] = true
+	}
+	if len(r.votes) >= r.quorum() {
+		r.becomeLeader()
+	}
+}
+
+func (r *Raft) handleAppend(msg Message) {
+	if msg.Term < r.term {
+		r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term})
+		return
+	}
+	// AppendEntries 来自合法 leader：无条件转为 follower 并重置选举计时。
+	r.state = Follower
+	r.leader = msg.From
+	r.resetElection()
+
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return
+	}
+	if msg.LogIndex > last {
+		r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term, LogIndex: last})
+		return
+	}
+	if msg.LogIndex > 0 {
+		term, err := r.storage.Term(msg.LogIndex)
+		if err != nil || term != msg.LogTerm {
+			r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term, LogIndex: last})
+			return
+		}
+	}
+
+	for i, e := range msg.Entries {
+		if e.Index > last+1 {
+			r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term, LogIndex: last})
+			return
+		}
+		if e.Index <= last {
+			term, err := r.storage.Term(e.Index)
+			if err != nil {
+				r.err = err
+				return
+			}
+			if term == e.Term {
+				continue
+			}
+			if err := r.storage.Truncate(e.Index); err != nil {
+				r.err = err
+				return
+			}
+		}
+		if err := r.storage.Append(msg.Entries[i:]); err != nil {
+			r.err = err
+			return
+		}
+		break
+	}
+
+	last, err = r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return
+	}
+	if msg.Commit > r.commit {
+		nc := msg.Commit
+		if nc > last {
+			nc = last
+		}
+		if nc > r.commit {
+			r.commit = nc
+			if err := r.persist(); err != nil {
+				r.err = err
+				return
+			}
+			r.applyCommitted()
+		}
+	}
+	r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term, Success: true, LogIndex: last})
+}
+
+func (r *Raft) handleAppendResp(msg Message) {
+	if msg.Term > r.term {
+		r.becomeFollower(msg.Term, 0)
+		return
+	}
+	if r.state != Leader || msg.Term != r.term {
+		return
+	}
+	p := r.progress[msg.From]
+	if p == nil {
+		return
+	}
+	if msg.Success {
+		if msg.LogIndex > p.Match {
+			p.Match = msg.LogIndex
+			p.Next = p.Match + 1
+		}
+		r.advanceCommit()
+		if last, err := r.storage.LastIndex(); err == nil && p.Next <= last {
+			r.sendAppend(msg.From)
+		}
+		return
+	}
+	if p.Next > 1 {
+		p.Next--
+	}
+	r.sendAppend(msg.From)
+}
+
+// advanceCommit 找到满足多数派 Match 且 Term 为当前 term 的最大 N。
+// Raft 不允许仅凭旧 term 的多数派直接提交，必须等当前 term 的条目。
+func (r *Raft) advanceCommit() {
+	last, err := r.storage.LastIndex()
+	if err != nil {
+		r.err = err
+		return
+	}
+	for n := last; n > r.commit; n-- {
+		term, err := r.storage.Term(n)
+		if err != nil {
+			continue
+		}
+		if term != r.term {
+			continue
+		}
+		count := 0
+		for _, p := range r.progress {
+			if p.Match >= n {
+				count++
+			}
+		}
+		if count >= r.quorum() {
+			r.commit = n
+			if err := r.persist(); err != nil {
+				r.err = err
+				return
+			}
+			r.applyCommitted()
+			for _, p := range r.cfg.Peers {
+				if p != r.cfg.ID {
+					r.sendAppend(p)
+				}
+			}
+			return
+		}
+	}
+}
+
+func (r *Raft) applyCommitted() {
+	if r.commit <= r.applied {
+		return
+	}
+	entries, err := r.storage.Entries(r.applied+1, r.commit+1)
+	if err != nil {
+		r.err = err
+		return
+	}
+	r.sm.Apply(entries)
+	r.applied = r.commit
+}

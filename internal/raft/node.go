@@ -2,8 +2,9 @@ package raft
 
 import "errors"
 
-// ErrNotImplemented 在最小 Raft 实现落地前返回。
-var ErrNotImplemented = errors.New("raft: not implemented (planned 2027-01)")
+// ErrNotImplemented 表示 Ready/Advance 驱动封装尚未实现。
+// 核心 Raft 已由 NewRaft 提供；Node 只是更高层的批处理接口。
+var ErrNotImplemented = errors.New("raft: Ready/Advance wrapper not implemented; use NewRaft")
 
 // Config 是单个 Raft 节点的静态配置。
 type Config struct {
@@ -29,12 +30,20 @@ const (
 	MsgSnapshotResp
 )
 
-// Message 是一条 Raft RPC；字段会随 M3 实现逐步补齐。
+// Message 是一条 Raft RPC。不同消息类型使用其中不同字段：
+//   - Vote：LogIndex/LogTerm 表示候选人的最后一条日志；
+//   - Append：LogIndex/LogTerm 表示 prevLog，Entries 为待复制日志；
+//   - AppendResp：Success/LogIndex 表示复制结果与 follower 的匹配位置。
 type Message struct {
-	Type MessageType
-	From uint64
-	To   uint64
-	Term uint64
+	Type     MessageType
+	From     uint64
+	To       uint64
+	Term     uint64
+	LogIndex uint64
+	LogTerm  uint64
+	Entries  []LogEntry
+	Commit   uint64
+	Success  bool
 }
 
 // SoftState 是不需要持久化的易变 leader 信息。
@@ -74,7 +83,7 @@ type Node interface {
 	Stop()
 }
 
-// NewNode 创建一个 Raft 节点；实现计划在 M3。
+// NewNode 创建 Ready 风格的 Raft 节点封装；当前请直接使用 NewRaft。
 func NewNode(cfg Config) (Node, error) {
 	return nil, ErrNotImplemented
 }
