@@ -1,0 +1,10 @@
+=== RUN   TestRaftKVPutReplicates
+--- PASS: TestRaftKVPutReplicates (0.25s)
+=== RUN   TestRaftKVFailover
+--- PASS: TestRaftKVFailover (0.36s)
+=== RUN   TestRaftKVRestartReplay
+--- PASS: TestRaftKVRestartReplay (0.10s)
+=== RUN   TestCommandCodec
+--- PASS: TestCommandCodec (0.00s)
+PASS
+ok  	shalekv/internal/raftkv	1.901s

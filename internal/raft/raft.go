@@ -3,6 +3,7 @@ package raft
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 var (
@@ -10,6 +11,8 @@ var (
 	ErrNotLeader = errors.New("raft: not leader")
 	// ErrStopped 表示节点已经停止。
 	ErrStopped = errors.New("raft: stopped")
+	// ErrTimeout 表示等待 apply 超时。
+	ErrTimeout = errors.New("raft: timeout")
 )
 
 // StateMachine 是 Raft 之下的确定性状态机。
@@ -47,6 +50,10 @@ type Raft struct {
 	outbox    []Message
 	stopped   bool
 	err       error
+
+	// applyCh 在 applied 推进时关闭并替换，用于向 WaitApplied 广播。
+	// 用“关闭 channel”而不是 Cond，是为了让等待方可以带超时 select。
+	applyCh chan struct{}
 }
 
 var _ StateMachine = (*noopStateMachine)(nil)
@@ -87,6 +94,7 @@ func NewRaft(cfg Config, storage Storage, sm StateMachine) (*Raft, error) {
 		term:     hs.Term,
 		votedFor: hs.VotedFor,
 		commit:   hs.Commit,
+		applyCh:  make(chan struct{}),
 	}
 	r.resetElection()
 	if r.commit > 0 {
@@ -572,4 +580,37 @@ func (r *Raft) applyCommitted() {
 	}
 	r.sm.Apply(entries)
 	r.applied = r.commit
+	// 广播 applied 变化：关闭旧 channel，等待者被唤醒后重新检查 applied。
+	close(r.applyCh)
+	r.applyCh = make(chan struct{})
+}
+
+// WaitApplied 等待 applied >= index，或节点停止/出错/超时。
+// 调用方通常先 Propose 拿到 index，再等待状态机应用完成。
+func (r *Raft) WaitApplied(index uint64, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		r.mu.Lock()
+		if r.applied >= index {
+			r.mu.Unlock()
+			return nil
+		}
+		if r.err != nil {
+			err := r.err
+			r.mu.Unlock()
+			return err
+		}
+		if r.stopped {
+			r.mu.Unlock()
+			return ErrStopped
+		}
+		ch := r.applyCh
+		r.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			return ErrTimeout
+		}
+	}
 }
