@@ -585,6 +585,33 @@ func (r *Raft) applyCommitted() {
 	r.applyCh = make(chan struct{})
 }
 
+// Barrier 在 leader 上追加一条 noop 并等待它 apply，作为读屏障。
+//
+// 这不是 ReadIndex：它会多写一条日志；但能保证读之前所有已提交写
+// 都已反映到本地状态机，适合先实现正确性，再优化成 ReadIndex/Lease Read。
+func (r *Raft) Barrier(timeout time.Duration) error {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return ErrStopped
+	}
+	if r.err != nil {
+		err := r.err
+		r.mu.Unlock()
+		return err
+	}
+	if r.state != Leader {
+		r.mu.Unlock()
+		return ErrNotLeader
+	}
+	idx, err := r.appendEntry(EntryNoop, nil)
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return r.WaitApplied(idx, timeout)
+}
+
 // WaitApplied 等待 applied >= index，或节点停止/出错/超时。
 // 调用方通常先 Propose 拿到 index，再等待状态机应用完成。
 func (r *Raft) WaitApplied(index uint64, timeout time.Duration) error {

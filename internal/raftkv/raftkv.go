@@ -94,6 +94,18 @@ func (kv *KV) Get(key []byte) ([]byte, error) {
 	return kv.engine.Get(key)
 }
 
+// GetLinearizable 是 leader 上的线性一致读。
+//
+// 实现方式：先追加 noop 并等待 apply，确保读之前已提交的写都已经进入本地
+// 状态机，然后再读。follower 返回 raft.ErrNotLeader；客户端需要把请求路由
+// 到 leader。这是正确性优先版本，后续可换成 ReadIndex/Lease Read。
+func (kv *KV) GetLinearizable(key []byte) ([]byte, error) {
+	if err := kv.node.Barrier(kv.timeout); err != nil {
+		return nil, err
+	}
+	return kv.engine.Get(key)
+}
+
 // Close 停止 Raft 节点；engine/storage 由调用方关闭。
 func (kv *KV) Close() error {
 	kv.node.Stop()

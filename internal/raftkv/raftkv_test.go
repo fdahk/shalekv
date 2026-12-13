@@ -171,6 +171,26 @@ func TestRaftKVFailover(t *testing.T) {
 	c.waitValue("a", "1")
 }
 
+func TestRaftKVLinearizableRead(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.tick(1, 40)
+	c.waitLeader(1)
+	if err := c.nodes[0].kv.Put([]byte("a"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	c.waitValue("a", "1")
+
+	got, err := c.nodes[0].kv.GetLinearizable([]byte("a"))
+	if err != nil || string(got) != "1" {
+		t.Fatalf("leader linearizable Get = %q, %v", got, err)
+	}
+	for i := 1; i < len(c.nodes); i++ {
+		if _, err := c.nodes[i].kv.GetLinearizable([]byte("a")); !errors.Is(err, raft.ErrNotLeader) {
+			t.Fatalf("follower %d GetLinearizable = %v, want ErrNotLeader", i+1, err)
+		}
+	}
+}
+
 func TestRaftKVRestartReplay(t *testing.T) {
 	root := t.TempDir()
 	openNode := func() (*KV, *storage.Engine, *raft.DiskStorage) {

@@ -1,0 +1,4 @@
+=== RUN   TestRaftKVLinearizableRead
+--- PASS: TestRaftKVLinearizableRead (0.24s)
+PASS
+ok  	shalekv/internal/raftkv	1.396s
