@@ -19,10 +19,18 @@ type testNode struct {
 }
 
 type testCluster struct {
-	t     *testing.T
-	nodes []*testNode
-	stop  chan struct{}
-	wg    sync.WaitGroup
+	t      *testing.T
+	nodes  []*testNode
+	stop   chan struct{}
+	wg     sync.WaitGroup
+	dropMu sync.Mutex
+	dropTo map[uint64]bool
+}
+
+func (c *testCluster) setDrop(id uint64, drop bool) {
+	c.dropMu.Lock()
+	c.dropTo[id] = drop
+	c.dropMu.Unlock()
 }
 
 func newTestCluster(t *testing.T, n int) *testCluster {
@@ -31,7 +39,7 @@ func newTestCluster(t *testing.T, n int) *testCluster {
 	for i := range peers {
 		peers[i] = uint64(i + 1)
 	}
-	c := &testCluster{t: t, stop: make(chan struct{})}
+	c := &testCluster{t: t, stop: make(chan struct{}), dropTo: make(map[uint64]bool)}
 	for i := 1; i <= n; i++ {
 		root := t.TempDir()
 		engine, err := storage.Open(storage.Options{
@@ -88,6 +96,12 @@ func (c *testCluster) pump() {
 	for _, n := range c.nodes {
 		for _, m := range n.kv.Node().ReadMessages() {
 			if m.To == 0 || int(m.To) > len(c.nodes) {
+				continue
+			}
+			c.dropMu.Lock()
+			drop := c.dropTo[m.To]
+			c.dropMu.Unlock()
+			if drop {
 				continue
 			}
 			if err := c.nodes[m.To-1].kv.Node().Step(m); err != nil && !errors.Is(err, raft.ErrStopped) {
@@ -322,5 +336,130 @@ func TestCommandCodec(t *testing.T) {
 		if _, err := decodeCommand(bad); !errors.Is(err, ErrBadCommand) {
 			t.Fatalf("decode %x = %v, want ErrBadCommand", bad, err)
 		}
+	}
+}
+
+func TestRaftKVSnapshotRestart(t *testing.T) {
+	root := t.TempDir()
+	openNode := func() (*KV, *storage.Engine, *raft.DiskStorage) {
+		engine, err := storage.Open(storage.Options{
+			Dir:            filepath.Join(root, "engine"),
+			MemTableSize:   1 << 20,
+			BlockCacheSize: 1 << 20,
+			SyncMode:       storage.SyncNever,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := raft.OpenStorage(filepath.Join(root, "raft"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kv, err := New(engine, raft.Config{
+			ID: 1, Peers: []uint64{1}, ElectionTick: 5, HeartbeatTick: 1,
+		}, st, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return kv, engine, st
+	}
+
+	kv, engine, st := openNode()
+	for i := 0; i < 20 && kv.Node().State() != raft.Leader; i++ {
+		kv.Node().Tick()
+	}
+	if kv.Node().State() != raft.Leader {
+		t.Fatal("single node not leader")
+	}
+	if err := kv.Put([]byte("a"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.PutWithTTL([]byte("ttl"), []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := kv.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	snapIndex := kv.SnapshotIndex()
+	if snapIndex == 0 {
+		t.Fatal("snapshot index is zero")
+	}
+	if first, err := st.FirstIndex(); err != nil || first != snapIndex+1 {
+		t.Fatalf("FirstIndex = %d, %v, want %d", first, err, snapIndex+1)
+	}
+	_ = kv.Close()
+	_ = engine.Close()
+	_ = st.Close()
+
+	kv2, engine2, st2 := openNode()
+	defer func() {
+		_ = kv2.Close()
+		_ = engine2.Close()
+		_ = st2.Close()
+	}()
+	if got, err := engine2.Get([]byte("a")); err != nil || string(got) != "1" {
+		t.Fatalf("Get a after snapshot restart = %q, %v", got, err)
+	}
+	ttl, has, err := kv2.TTL([]byte("ttl"))
+	if err != nil || !has || ttl <= 0 {
+		t.Fatalf("TTL after snapshot restart = %v, %v, %v", ttl, has, err)
+	}
+	if kv2.SnapshotIndex() != snapIndex {
+		t.Fatalf("SnapshotIndex after restart = %d, want %d", kv2.SnapshotIndex(), snapIndex)
+	}
+	if kv2.Node().Applied() < snapIndex {
+		t.Fatalf("Applied after restart = %d, want >= %d", kv2.Node().Applied(), snapIndex)
+	}
+	if first, err := st2.FirstIndex(); err != nil || first != snapIndex+1 {
+		t.Fatalf("FirstIndex after restart = %d, %v, want %d", first, err, snapIndex+1)
+	}
+}
+
+func TestRaftKVInstallSnapshot(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.tick(1, 40)
+	c.waitLeader(1)
+	leader := c.nodes[0].kv
+	if err := leader.Put([]byte("a"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	c.waitValue("a", "1")
+
+	c.setDrop(3, true)
+	if err := leader.Put([]byte("b"), []byte("2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.Put([]byte("c"), []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	// 节点 2 应已跟上；节点 3 被丢包。
+	for i := 0; i < 1000; i++ {
+		got, err := c.nodes[1].engine.Get([]byte("c"))
+		if err == nil && string(got) == "3" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := leader.Snapshot(); err != nil {
+		t.Fatal(err)
+	}
+	snapIndex := leader.SnapshotIndex()
+	if snapIndex == 0 {
+		t.Fatal("snapshot index is zero")
+	}
+
+	c.setDrop(3, false)
+	c.tick(1, 10)
+	c.waitValue("a", "1")
+	c.waitValue("b", "2")
+	c.waitValue("c", "3")
+	if c.nodes[2].kv.Node().Applied() < snapIndex {
+		t.Fatalf("node3 applied=%d, want >= snapshot %d", c.nodes[2].kv.Node().Applied(), snapIndex)
+	}
+	if c.nodes[2].kv.SnapshotIndex() != snapIndex {
+		t.Fatalf("node3 snapshot=%d, want %d", c.nodes[2].kv.SnapshotIndex(), snapIndex)
+	}
+	if first, err := c.nodes[2].st.FirstIndex(); err != nil || first != snapIndex+1 {
+		t.Fatalf("node3 first log index=%d, %v, want %d", first, err, snapIndex+1)
 	}
 }

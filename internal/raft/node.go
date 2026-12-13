@@ -44,6 +44,7 @@ type Message struct {
 	Entries  []LogEntry
 	Commit   uint64
 	Success  bool
+	Snapshot *Snapshot
 }
 
 // SoftState 是不需要持久化的易变 leader 信息。

@@ -2,6 +2,7 @@ package raft
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -13,7 +14,16 @@ var (
 	ErrStopped = errors.New("raft: stopped")
 	// ErrTimeout 表示等待 apply 超时。
 	ErrTimeout = errors.New("raft: timeout")
+	// ErrNoSnapshotter 表示状态机不支持 Snapshot/Restore。
+	ErrNoSnapshotter = errors.New("raft: state machine does not implement Snapshotter")
 )
+
+// Snapshotter 是可选能力：状态机可以导出/恢复一份快照。
+// 快照必须包含状态机在某个 applied index 上的完整状态。
+type Snapshotter interface {
+	Snapshot() ([]byte, error)
+	Restore(data []byte) error
+}
 
 // StateMachine 是 Raft 之下的确定性状态机。
 //
@@ -26,9 +36,10 @@ type StateMachine interface {
 // Raft 是单个 Raft 组的核心状态机。
 //
 // 设计边界：
-//   - 只实现选举、日志复制、commit/apply；快照、成员变更、ReadIndex 后置；
+//   - 已实现选举、日志复制、commit/apply、快照/日志压缩、InstallSnapshot；
+//   - 成员变更、ReadIndex/Lease Read 后置；
 //   - 消息通过 ReadMessages 取出，由驱动方负责网络发送；测试用内存网络泵；
-//   - 持久化通过 Storage，Append/SaveHardState 返回即已 fsync。
+//   - 持久化通过 Storage，Append/SaveHardState/SaveSnapshot 返回即已 fsync。
 //
 // 并发：所有公开方法内部加锁；StateMachine.Apply 在锁内执行，必须很快且不可重入。
 type Raft struct {
@@ -41,6 +52,8 @@ type Raft struct {
 	votedFor  uint64
 	commit    uint64
 	applied   uint64
+	snapIndex uint64
+	snapTerm  uint64
 	leader    uint64
 	heartbeat int
 	election  int
@@ -86,18 +99,39 @@ func NewRaft(cfg Config, storage Storage, sm StateMachine) (*Raft, error) {
 	if err != nil {
 		return nil, err
 	}
+	snap, err := storage.LoadSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	commit := hs.Commit
+	if commit < snap.Index {
+		// 快照已经包含 index 之前的状态，commit 不能落后于它。
+		commit = snap.Index
+	}
 	r := &Raft{
-		cfg:      cfg,
-		storage:  storage,
-		sm:       sm,
-		state:    Follower,
-		term:     hs.Term,
-		votedFor: hs.VotedFor,
-		commit:   hs.Commit,
-		applyCh:  make(chan struct{}),
+		cfg:       cfg,
+		storage:   storage,
+		sm:        sm,
+		state:     Follower,
+		term:      hs.Term,
+		votedFor:  hs.VotedFor,
+		commit:    commit,
+		applied:   snap.Index,
+		snapIndex: snap.Index,
+		snapTerm:  snap.Term,
+		applyCh:   make(chan struct{}),
+	}
+	if snap.Index > 0 {
+		restorer, ok := sm.(Snapshotter)
+		if !ok {
+			return nil, fmt.Errorf("%w: snapshot index %d", ErrNoSnapshotter, snap.Index)
+		}
+		if err := restorer.Restore(snap.Data); err != nil {
+			return nil, fmt.Errorf("raft: restore snapshot: %w", err)
+		}
 	}
 	r.resetElection()
-	if r.commit > 0 {
+	if r.commit > r.applied {
 		r.applyCommitted()
 	}
 	return r, nil
@@ -210,6 +244,10 @@ func (r *Raft) Step(msg Message) error {
 	case MsgAppend, MsgHeartbeat:
 		r.handleAppend(msg)
 	case MsgAppendResp:
+		r.handleAppendResp(msg)
+	case MsgSnapshot:
+		r.handleSnapshot(msg)
+	case MsgSnapshotResp:
 		r.handleAppendResp(msg)
 	}
 	return r.err
@@ -369,6 +407,24 @@ func (r *Raft) sendAppend(peer uint64) {
 	if p.Next > last+1 {
 		p.Next = last + 1
 	}
+	// follower 需要的下一条已经被快照压缩：直接发 InstallSnapshot。
+	if p.Next <= r.snapIndex {
+		snap, err := r.storage.LoadSnapshot()
+		if err != nil {
+			r.err = err
+			return
+		}
+		if snap.Index == 0 {
+			r.err = fmt.Errorf("%w: next=%d snapshot index=%d", ErrCompacted, p.Next, r.snapIndex)
+			return
+		}
+		r.send(Message{
+			Type: MsgSnapshot, To: peer, Term: r.term,
+			LogIndex: snap.Index, LogTerm: snap.Term,
+			Snapshot: &snap,
+		})
+		return
+	}
 	prev := p.Next - 1
 	prevTerm, err := r.storage.Term(prev)
 	if err != nil {
@@ -499,6 +555,56 @@ func (r *Raft) handleAppend(msg Message) {
 		}
 	}
 	r.send(Message{Type: MsgAppendResp, To: msg.From, Term: r.term, Success: true, LogIndex: last})
+}
+
+// handleSnapshot 处理 leader 发来的 InstallSnapshot。
+// 先恢复状态机，再落快照并丢弃日志后缀；这样崩溃后即使日志不完整，
+// 也能从快照恢复到一个一致的状态。
+func (r *Raft) handleSnapshot(msg Message) {
+	if msg.Term < r.term {
+		r.send(Message{Type: MsgSnapshotResp, To: msg.From, Term: r.term})
+		return
+	}
+	if msg.Snapshot == nil {
+		return
+	}
+	snap := *msg.Snapshot
+	if snap.Index <= r.applied {
+		r.send(Message{Type: MsgSnapshotResp, To: msg.From, Term: r.term, Success: true, LogIndex: r.applied})
+		return
+	}
+	restorer, ok := r.sm.(Snapshotter)
+	if !ok {
+		r.err = ErrNoSnapshotter
+		return
+	}
+	if err := restorer.Restore(snap.Data); err != nil {
+		r.err = fmt.Errorf("raft: restore snapshot: %w", err)
+		return
+	}
+	if err := r.storage.SaveSnapshot(snap); err != nil {
+		r.err = err
+		return
+	}
+	// 快照是权威状态；丢弃快照之后的旧日志后缀，后续由 leader 重新复制。
+	if err := r.storage.Truncate(snap.Index + 1); err != nil {
+		r.err = err
+		return
+	}
+	r.snapIndex = snap.Index
+	r.snapTerm = snap.Term
+	r.applied = snap.Index
+	r.state = Follower
+	r.leader = msg.From
+	r.resetElection()
+	if r.commit < snap.Index {
+		r.commit = snap.Index
+		if err := r.persist(); err != nil {
+			r.err = err
+			return
+		}
+	}
+	r.send(Message{Type: MsgSnapshotResp, To: msg.From, Term: r.term, Success: true, LogIndex: snap.Index})
 }
 
 func (r *Raft) handleAppendResp(msg Message) {
@@ -640,4 +746,46 @@ func (r *Raft) WaitApplied(index uint64, timeout time.Duration) error {
 			return ErrTimeout
 		}
 	}
+}
+
+// Snapshot 把当前 applied 状态导出为快照，并压缩 <= index 的日志。
+// 状态机必须实现 Snapshotter；没有实现时返回 ErrNoSnapshotter。
+func (r *Raft) Snapshot() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return ErrStopped
+	}
+	if r.err != nil {
+		return r.err
+	}
+	if r.applied == 0 || r.applied <= r.snapIndex {
+		return nil
+	}
+	ss, ok := r.sm.(Snapshotter)
+	if !ok {
+		return ErrNoSnapshotter
+	}
+	data, err := ss.Snapshot()
+	if err != nil {
+		return fmt.Errorf("raft: create snapshot: %w", err)
+	}
+	term, err := r.storage.Term(r.applied)
+	if err != nil {
+		return err
+	}
+	snap := Snapshot{Index: r.applied, Term: term, Data: data}
+	if err := r.storage.SaveSnapshot(snap); err != nil {
+		return err
+	}
+	r.snapIndex = snap.Index
+	r.snapTerm = snap.Term
+	return nil
+}
+
+// SnapshotIndex 返回最近一次快照覆盖的日志索引。
+func (r *Raft) SnapshotIndex() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.snapIndex
 }

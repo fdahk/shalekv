@@ -36,3 +36,4 @@
 | M3 | [TCP transport](reports/M3-20261213-tcp-transport.md) | 2026-12-13 | 三节点真实 TCP 选主并复制 Put；并发写帧无交错 |
 | M3 | [Raft RESP](reports/M3-20261213-raft-resp.md) | 2026-12-13 | 三进程 RESP 集群 leader 写、三节点读通过 |
 | M3 | [Raft TTL/CAS](reports/M3-20261213-raft-ttl-cas.md) | 2026-12-13 | TTL/EXPIRE/CAS 进入 Raft 编码；三进程 CAS/TTL 通过 |
+| M3 | [Raft 快照](reports/M3-20261213-raft-snapshot.md) | 2026-12-13 | 快照压缩/重启/损坏检测；落后 follower 通过 InstallSnapshot 补齐 |

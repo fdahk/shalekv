@@ -7,6 +7,7 @@
 package raftkv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,6 +25,8 @@ var (
 	ErrBadCommand = errors.New("raftkv: bad command")
 	// ErrNoResult 表示等待的 apply 结果不存在（通常说明 index 已被清理）。
 	ErrNoResult = errors.New("raftkv: apply result unavailable")
+	// ErrBadSnapshot 表示快照数据损坏或版本不匹配。
+	ErrBadSnapshot = errors.New("raftkv: bad snapshot")
 )
 
 const (
@@ -140,6 +143,16 @@ func (kv *KV) GetLinearizable(key []byte) ([]byte, error) {
 	return kv.engine.Get(key)
 }
 
+// Snapshot 导出当前状态并压缩 Raft 日志；状态机必须实现 raft.Snapshotter。
+func (kv *KV) Snapshot() error {
+	return kv.node.Snapshot()
+}
+
+// SnapshotIndex 返回最近一次快照覆盖的日志索引。
+func (kv *KV) SnapshotIndex() uint64 {
+	return kv.node.SnapshotIndex()
+}
+
 // Close 停止 Raft 节点；engine/storage 由调用方关闭。
 func (kv *KV) Close() error {
 	kv.node.Stop()
@@ -163,11 +176,18 @@ type stateMachine struct {
 	mu      sync.Mutex
 	err     error
 	results map[uint64]bool
+	ttls    map[string]int64 // key -> 绝对过期时间（UnixNano），0 表示无 TTL
 }
 
 func newStateMachine(engine *storage.Engine) *stateMachine {
-	return &stateMachine{engine: engine, results: make(map[uint64]bool)}
+	return &stateMachine{
+		engine:  engine,
+		results: make(map[uint64]bool),
+		ttls:    make(map[string]int64),
+	}
 }
+
+var _ raft.Snapshotter = (*stateMachine)(nil)
 
 func (s *stateMachine) Apply(entries []raft.LogEntry) {
 	for _, e := range entries {
@@ -183,20 +203,42 @@ func (s *stateMachine) Apply(entries []raft.LogEntry) {
 		switch cmd.op {
 		case cmdPut:
 			err = s.engine.Put(cmd.key, cmd.value)
+			if err == nil {
+				s.clearTTL(cmd.key)
+			}
 		case cmdDelete:
 			err = s.engine.Delete(cmd.key)
+			if err == nil {
+				s.clearTTL(cmd.key)
+			}
 			ok = true
 		case cmdPutTTL:
 			if cmd.ttl <= 0 {
 				err = s.engine.Delete(cmd.key)
+				if err == nil {
+					s.clearTTL(cmd.key)
+				}
 			} else {
 				err = s.engine.PutWithTTL(cmd.key, cmd.value, cmd.ttl)
+				if err == nil {
+					s.setTTL(cmd.key, cmd.ttl)
+				}
 			}
 			ok = true
 		case cmdExpire:
 			ok, err = s.engine.Expire(cmd.key, cmd.ttl)
+			if err == nil {
+				if ok && cmd.ttl > 0 {
+					s.setTTL(cmd.key, cmd.ttl)
+				} else {
+					s.clearTTL(cmd.key)
+				}
+			}
 		case cmdCAS:
 			ok, err = s.engine.CAS(cmd.key, cmd.expected, cmd.value)
+			if err == nil && ok {
+				s.clearTTL(cmd.key)
+			}
 		default:
 			err = fmt.Errorf("%w: unknown op %d", ErrBadCommand, cmd.op)
 		}
@@ -248,6 +290,141 @@ func (s *stateMachine) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.err
+}
+
+func (s *stateMachine) setTTL(key []byte, ttl time.Duration) {
+	s.mu.Lock()
+	s.ttls[string(key)] = time.Now().Add(ttl).UnixNano()
+	s.mu.Unlock()
+}
+
+func (s *stateMachine) clearTTL(key []byte) {
+	s.mu.Lock()
+	delete(s.ttls, string(key))
+	s.mu.Unlock()
+}
+
+func (s *stateMachine) expireAt(key []byte) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ttls[string(key)]
+}
+
+const snapshotMagic = "RKVSNAP1"
+
+// Snapshot 导出一致性快照：key/value + 绝对过期时间。
+// 只记录 TTL 绝对值，恢复时换算成剩余时长，避免节点间时钟偏差被放大。
+func (s *stateMachine) Snapshot() ([]byte, error) {
+	snap, err := s.engine.NewSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snap.Close()
+	it, err := snap.NewIterator(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+
+	var buf bytes.Buffer
+	buf.WriteString(snapshotMagic)
+	now := time.Now().UnixNano()
+	for it.Valid() {
+		key := append([]byte(nil), it.Key()...)
+		value := append([]byte(nil), it.Value()...)
+		expireAt := s.expireAt(key)
+		if expireAt != 0 && expireAt <= now {
+			it.Next()
+			continue
+		}
+		buf.Write(binary.BigEndian.AppendUint32(nil, uint32(len(key))))
+		buf.Write(key)
+		buf.Write(binary.BigEndian.AppendUint32(nil, uint32(len(value))))
+		buf.Write(value)
+		buf.Write(binary.BigEndian.AppendUint64(nil, uint64(expireAt)))
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return nil, err
+	}
+	buf.Write(binary.BigEndian.AppendUint32(nil, ^uint32(0)))
+	return buf.Bytes(), nil
+}
+
+// Restore 用快照覆盖本地状态机；先清空旧 key，避免删除过的 key 复活。
+func (s *stateMachine) Restore(data []byte) error {
+	if !bytes.HasPrefix(data, []byte(snapshotMagic)) {
+		return fmt.Errorf("%w: magic", ErrBadSnapshot)
+	}
+	it, err := s.engine.Scan(nil, nil)
+	if err != nil {
+		return err
+	}
+	var keys [][]byte
+	for it.Valid() {
+		keys = append(keys, append([]byte(nil), it.Key()...))
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		_ = it.Close()
+		return err
+	}
+	if err := it.Close(); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := s.engine.Delete(key); err != nil {
+			return err
+		}
+	}
+
+	ttls := make(map[string]int64)
+	rest := data[len(snapshotMagic):]
+	now := time.Now().UnixNano()
+	for {
+		if len(rest) < 4 {
+			return fmt.Errorf("%w: truncated", ErrBadSnapshot)
+		}
+		if binary.BigEndian.Uint32(rest[:4]) == ^uint32(0) {
+			rest = rest[4:]
+			break
+		}
+		key, next, err := readBytes(rest)
+		if err != nil {
+			return fmt.Errorf("%w: key", ErrBadSnapshot)
+		}
+		value, next2, err := readBytes(next)
+		if err != nil {
+			return fmt.Errorf("%w: value", ErrBadSnapshot)
+		}
+		if len(next2) < 8 {
+			return fmt.Errorf("%w: ttl", ErrBadSnapshot)
+		}
+		expireAt := int64(binary.BigEndian.Uint64(next2[:8]))
+		rest = next2[8:]
+		if expireAt != 0 && expireAt <= now {
+			continue
+		}
+		if expireAt != 0 {
+			err = s.engine.PutWithTTL(key, value, time.Until(time.Unix(0, expireAt)))
+			if err == nil {
+				ttls[string(key)] = expireAt
+			}
+		} else {
+			err = s.engine.Put(key, value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if len(rest) != 0 {
+		return fmt.Errorf("%w: trailing bytes", ErrBadSnapshot)
+	}
+	s.mu.Lock()
+	s.ttls = ttls
+	s.results = make(map[uint64]bool)
+	s.mu.Unlock()
+	return nil
 }
 
 // command 是 Raft 日志中的命令。expected/expectMissing 只用于 CAS。

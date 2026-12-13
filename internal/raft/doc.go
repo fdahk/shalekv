@@ -1,7 +1,8 @@
 // Package raft 将实现 shalekv 自研的 Raft 共识核心。
 //
-// 状态：占位。最小实现（选举、日志复制、提交）计划 2027-01 启动，与 M1b/M2
-// 并行；完整实现（快照、成员变更、ReadIndex）在 M3。
+// 状态：持久化日志/HardState、选举、日志复制、commit/apply、快照/日志压缩、
+// InstallSnapshot、TCP transport、读屏障已可用；成员变更、ReadIndex/Lease Read
+// 仍待补。
 //
 // 规划的文件划分与 docs/技术文档/Raft/00-Raft实现总览与对比.md 对齐：
 //

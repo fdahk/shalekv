@@ -23,13 +23,15 @@ var (
 
 // Storage 是 Raft 需要的持久化边界。
 //
-// 契约：Append/Truncate/SaveHardState 返回前必须已经 fsync。
+// 契约：Append/Truncate/SaveHardState/SaveSnapshot 返回前必须已经 fsync。
 // 否则崩溃后可能选出一个日志更旧的 leader，或者重复投票。
 type Storage interface {
 	LogStore
 
 	SaveHardState(HardState) error
 	LoadHardState() (HardState, error)
+	SaveSnapshot(Snapshot) error
+	LoadSnapshot() (Snapshot, error)
 	Close() error
 }
 
@@ -40,13 +42,17 @@ type Storage interface {
 //
 // 这是教学实现：日志截断会重写整个文件，适合正确性验证，不适合超大日志。
 type DiskStorage struct {
-	mu       sync.Mutex
-	dir      string
-	logPath  string
-	hardPath string
-	f        *os.File
-	entries  []LogEntry
-	size     int64 // 日志文件中有效字节数
+	mu           sync.Mutex
+	dir          string
+	logPath      string
+	hardPath     string
+	snapshotPath string
+	f            *os.File
+	entries      []LogEntry
+	size         int64 // 日志文件中有效字节数
+	snapIndex    uint64
+	snapTerm     uint64
+	snapData     []byte
 }
 
 var _ Storage = (*DiskStorage)(nil)
@@ -60,9 +66,13 @@ func OpenStorage(dir string) (*DiskStorage, error) {
 		return nil, err
 	}
 	s := &DiskStorage{
-		dir:      dir,
-		logPath:  filepath.Join(dir, "raft.log"),
-		hardPath: filepath.Join(dir, "raft.hardstate"),
+		dir:          dir,
+		logPath:      filepath.Join(dir, "raft.log"),
+		hardPath:     filepath.Join(dir, "raft.hardstate"),
+		snapshotPath: filepath.Join(dir, "raft.snapshot"),
+	}
+	if err := s.loadSnapshotLocked(); err != nil {
+		return nil, err
 	}
 	f, err := os.OpenFile(s.logPath, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
@@ -129,6 +139,18 @@ func (s *DiskStorage) loadLog() error {
 		entries = append(entries, e)
 		good += int64(n) + int64(length)
 	}
+	// 快照落盘后、日志压缩前崩溃时，日志里可能还留着 <= snapshot.Index 的
+	// 旧条目；打开时直接丢弃，并校验剩余条目与快照首尾相接。
+	if s.snapIndex > 0 {
+		drop := 0
+		for drop < len(entries) && entries[drop].Index <= s.snapIndex {
+			drop++
+		}
+		entries = entries[drop:]
+		if len(entries) > 0 && entries[0].Index != s.snapIndex+1 {
+			return fmt.Errorf("%w: log starts at %d after snapshot %d", ErrCorruptLog, entries[0].Index, s.snapIndex)
+		}
+	}
 	s.entries = entries
 	s.size = good
 	if err := s.f.Truncate(good); err != nil {
@@ -156,7 +178,7 @@ func (s *DiskStorage) FirstIndex() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.entries) == 0 {
-		return 1, nil
+		return s.snapIndex + 1, nil
 	}
 	return s.entries[0].Index, nil
 }
@@ -165,7 +187,7 @@ func (s *DiskStorage) LastIndex() (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.entries) == 0 {
-		return 0, nil
+		return s.snapIndex, nil
 	}
 	return s.entries[len(s.entries)-1].Index, nil
 }
@@ -175,6 +197,12 @@ func (s *DiskStorage) Term(index uint64) (uint64, error) {
 	defer s.mu.Unlock()
 	if index == 0 {
 		return 0, nil
+	}
+	if s.snapIndex > 0 && index == s.snapIndex {
+		return s.snapTerm, nil
+	}
+	if index < s.snapIndex {
+		return 0, ErrCompacted
 	}
 	if len(s.entries) == 0 {
 		return 0, ErrUnavailable
@@ -195,6 +223,9 @@ func (s *DiskStorage) Entries(lo, hi uint64) ([]LogEntry, error) {
 	defer s.mu.Unlock()
 	if lo >= hi {
 		return nil, nil
+	}
+	if s.snapIndex > 0 && lo <= s.snapIndex {
+		return nil, ErrCompacted
 	}
 	if len(s.entries) == 0 {
 		return nil, ErrUnavailable
@@ -228,6 +259,9 @@ func (s *DiskStorage) Append(entries []LogEntry) error {
 	if first == 0 {
 		return fmt.Errorf("raft: log index 0 is reserved")
 	}
+	if first <= s.snapIndex {
+		return fmt.Errorf("%w: append at %d <= snapshot %d", ErrCompacted, first, s.snapIndex)
+	}
 	if len(s.entries) > 0 && first <= s.entries[len(s.entries)-1].Index {
 		if err := s.truncateLocked(first); err != nil {
 			return err
@@ -238,9 +272,8 @@ func (s *DiskStorage) Append(entries []LogEntry) error {
 		if first != want {
 			return fmt.Errorf("raft: append starts at %d, want %d", first, want)
 		}
-	} else if first != 1 {
-		// 没有快照时日志必须从 1 开始；有快照后再扩展 firstIndex。
-		return fmt.Errorf("raft: first log index must be 1, got %d", first)
+	} else if first != s.snapIndex+1 {
+		return fmt.Errorf("raft: first log index must be %d, got %d", s.snapIndex+1, first)
 	}
 	for i := 1; i < len(entries); i++ {
 		if entries[i].Index != entries[i-1].Index+1 {
@@ -367,6 +400,147 @@ func (s *DiskStorage) rewriteLocked(entries []LogEntry) error {
 	s.f = nf
 	s.size = size
 	return nil
+}
+
+// SaveSnapshot 原子写快照，然后丢弃 <= snap.Index 的日志。
+//
+// 顺序很重要：先落快照、再压缩日志。反过来的话，崩溃后可能既没有快照、
+// 日志又被删了，状态机无法恢复。
+func (s *DiskStorage) SaveSnapshot(snap Snapshot) error {
+	if snap.Index == 0 {
+		return errors.New("raft: snapshot index must be non-zero")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if snap.Index < s.snapIndex {
+		return fmt.Errorf("raft: snapshot index %d older than %d", snap.Index, s.snapIndex)
+	}
+	if err := s.writeSnapshotLocked(snap); err != nil {
+		return err
+	}
+	s.snapIndex = snap.Index
+	s.snapTerm = snap.Term
+	s.snapData = append([]byte(nil), snap.Data...)
+	return s.compactLocked(snap.Index)
+}
+
+// LoadSnapshot 返回当前快照；没有快照时返回零值。
+func (s *DiskStorage) LoadSnapshot() (Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapIndex == 0 {
+		return Snapshot{}, nil
+	}
+	return Snapshot{Index: s.snapIndex, Term: s.snapTerm, Data: append([]byte(nil), s.snapData...)}, nil
+}
+
+const snapshotMagic = "SHSNAP01"
+
+func (s *DiskStorage) writeSnapshotLocked(snap Snapshot) error {
+	header := make([]byte, 8+8+8+8)
+	copy(header[0:8], snapshotMagic)
+	binary.BigEndian.PutUint64(header[8:16], snap.Index)
+	binary.BigEndian.PutUint64(header[16:24], snap.Term)
+	binary.BigEndian.PutUint64(header[24:32], uint64(len(snap.Data)))
+
+	tmp := s.snapshotPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := writeFull(f, header); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := writeFull(f, snap.Data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	sum := crc32.New(castagnoli)
+	_, _ = sum.Write(header)
+	_, _ = sum.Write(snap.Data)
+	var tail [4]byte
+	binary.BigEndian.PutUint32(tail[:], sum.Sum32())
+	if err := writeFull(f, tail[:]); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.snapshotPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(s.dir)
+}
+
+func (s *DiskStorage) loadSnapshotLocked() error {
+	snap, err := readSnapshotFile(s.snapshotPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.snapIndex = snap.Index
+	s.snapTerm = snap.Term
+	s.snapData = snap.Data
+	return nil
+}
+
+func readSnapshotFile(path string) (Snapshot, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if len(raw) < 8+8+8+8+4 {
+		return Snapshot{}, fmt.Errorf("%w: short snapshot", ErrCorruptLog)
+	}
+	if string(raw[0:8]) != snapshotMagic {
+		return Snapshot{}, fmt.Errorf("%w: bad snapshot magic", ErrCorruptLog)
+	}
+	index := binary.BigEndian.Uint64(raw[8:16])
+	term := binary.BigEndian.Uint64(raw[16:24])
+	n := binary.BigEndian.Uint64(raw[24:32])
+	if index == 0 {
+		return Snapshot{}, fmt.Errorf("%w: snapshot index 0", ErrCorruptLog)
+	}
+	if n > uint64(len(raw)-32-4) {
+		return Snapshot{}, fmt.Errorf("%w: snapshot length %d", ErrCorruptLog, n)
+	}
+	payload := raw[32 : 32+n]
+	sum := crc32.Checksum(raw[:32+n], castagnoli)
+	want := binary.BigEndian.Uint32(raw[32+n : 36+n])
+	if sum != want {
+		return Snapshot{}, fmt.Errorf("%w: snapshot crc", ErrCorruptLog)
+	}
+	return Snapshot{Index: index, Term: term, Data: append([]byte(nil), payload...)}, nil
+}
+
+// compactLocked 保留 index 之后的日志，丢弃 <= index 的旧条目。
+func (s *DiskStorage) compactLocked(index uint64) error {
+	if len(s.entries) == 0 {
+		return nil
+	}
+	drop := 0
+	for drop < len(s.entries) && s.entries[drop].Index <= index {
+		drop++
+	}
+	if drop == 0 {
+		return nil
+	}
+	s.entries = s.entries[drop:]
+	return s.rewriteLocked(s.entries)
 }
 
 // SaveHardState 原子写 HardState。必须先于任何依赖它的消息发送。

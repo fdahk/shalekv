@@ -1,0 +1,16 @@
+== storage ==
+=== RUN   TestStorageSnapshotCompactRestart
+--- PASS: TestStorageSnapshotCompactRestart (0.03s)
+=== RUN   TestStorageSnapshotTruncateSuffix
+--- PASS: TestStorageSnapshotTruncateSuffix (0.03s)
+=== RUN   TestStorageSnapshotCorrupt
+--- PASS: TestStorageSnapshotCorrupt (0.01s)
+PASS
+ok  	shalekv/internal/raft	1.516s
+== raftkv snapshot ==
+=== RUN   TestRaftKVSnapshotRestart
+--- PASS: TestRaftKVSnapshotRestart (0.14s)
+=== RUN   TestRaftKVInstallSnapshot
+--- PASS: TestRaftKVInstallSnapshot (0.32s)
+PASS
+ok  	shalekv/internal/raftkv	1.855s

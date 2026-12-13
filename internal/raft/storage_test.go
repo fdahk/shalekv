@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -200,5 +201,97 @@ func TestStorageRejectInvalidAppend(t *testing.T) {
 	}
 	if err := s.Append([]LogEntry{{Index: 4, Term: 2}}); err == nil {
 		t.Fatal("gap append accepted")
+	}
+}
+
+func TestStorageSnapshotCompactRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStorage(t, dir)
+	if err := s.Append(testEntries(1, 5, 1)); err != nil {
+		t.Fatal(err)
+	}
+	snap := Snapshot{Index: 3, Term: 2, Data: []byte{1, 2, 3, 4}}
+	if err := s.SaveSnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	if first, _ := s.FirstIndex(); first != 4 {
+		t.Fatalf("FirstIndex = %d, want 4", first)
+	}
+	if last, _ := s.LastIndex(); last != 5 {
+		t.Fatalf("LastIndex = %d, want 5", last)
+	}
+	if term, err := s.Term(3); err != nil || term != 2 {
+		t.Fatalf("Term(3) = %d, %v", term, err)
+	}
+	if _, err := s.Term(2); !errors.Is(err, ErrCompacted) {
+		t.Fatalf("Term(2) = %v, want ErrCompacted", err)
+	}
+	if _, err := s.Entries(3, 6); !errors.Is(err, ErrCompacted) {
+		t.Fatalf("Entries(3,6) = %v, want ErrCompacted", err)
+	}
+	got, err := s.Entries(4, 6)
+	if err != nil || len(got) != 2 || got[0].Index != 4 || got[1].Index != 5 {
+		t.Fatalf("Entries(4,6) = %+v, %v", got, err)
+	}
+	if err := s.Append([]LogEntry{{Index: 6, Term: 3, Type: EntryNormal}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	s = openTestStorage(t, dir)
+	defer s.Close()
+	gotSnap, err := s.LoadSnapshot()
+	if err != nil || gotSnap.Index != 3 || gotSnap.Term != 2 || !bytes.Equal(gotSnap.Data, snap.Data) {
+		t.Fatalf("LoadSnapshot = %+v, %v", gotSnap, err)
+	}
+	if last, _ := s.LastIndex(); last != 6 {
+		t.Fatalf("LastIndex after restart = %d, want 6", last)
+	}
+	if term, err := s.Term(4); err != nil || term != 1 {
+		t.Fatalf("Term(4) = %d, %v", term, err)
+	}
+}
+
+func TestStorageSnapshotTruncateSuffix(t *testing.T) {
+	s := openTestStorage(t, t.TempDir())
+	defer s.Close()
+	if err := s.Append(testEntries(1, 5, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSnapshot(Snapshot{Index: 2, Term: 1, Data: []byte("s")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Truncate(3); err != nil {
+		t.Fatal(err)
+	}
+	if last, _ := s.LastIndex(); last != 2 {
+		t.Fatalf("LastIndex after Truncate(3) = %d, want 2", last)
+	}
+	if err := s.Append([]LogEntry{{Index: 3, Term: 9, Type: EntryNormal}}); err != nil {
+		t.Fatal(err)
+	}
+	if term, err := s.Term(3); err != nil || term != 9 {
+		t.Fatalf("Term(3) = %d, %v", term, err)
+	}
+}
+
+func TestStorageSnapshotCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStorage(t, dir)
+	if err := s.SaveSnapshot(Snapshot{Index: 1, Term: 1, Data: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	path := filepath.Join(dir, "raft.snapshot")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[0] ^= 0xff
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStorage(dir); !errors.Is(err, ErrCorruptLog) {
+		t.Fatalf("OpenStorage corrupt snapshot = %v, want ErrCorruptLog", err)
 	}
 }
