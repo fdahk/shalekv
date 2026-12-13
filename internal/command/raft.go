@@ -2,27 +2,33 @@ package command
 
 import (
 	"errors"
+	"math"
 	"strings"
+	"time"
 
 	"shalekv/internal/raft"
 	"shalekv/internal/resp"
 	"shalekv/internal/storage"
 )
 
-// RaftKV 是 Raft 模式下命令层需要的最小能力面。
+// RaftKV 是 Raft 模式下命令层需要的能力面。
 // 具体实现是 internal/raftkv.KV；这里用接口隔离，便于单测。
 type RaftKV interface {
 	Get(key []byte) ([]byte, error)
 	Put(key, value []byte) error
 	Delete(key []byte) error
+	PutWithTTL(key, value []byte, ttl time.Duration) error
+	Expire(key []byte, ttl time.Duration) (bool, error)
+	TTL(key []byte) (time.Duration, bool, error)
+	CAS(key, expected, value []byte, expectMissing bool) (bool, error)
 }
 
 // RaftExecutor 是 Raft 模式的命令处理器。
 //
 // 与单机 Executor 的差异：
-//   - SET/DEL 走 Raft，follower 返回 not leader；
-//   - GET/EXISTS 读本地状态机，可能是 stale read；
-//   - TTL/EXPIRE/CAS 尚未进入 Raft 命令编码，直接返回不支持。
+//   - SET/DEL/EXPIRE/CAS 走 Raft，follower 返回 not leader；
+//   - GET/EXISTS/TTL 读本地状态机，可能是 stale read；
+//   - 仍不支持 Batch/MGET 等尚未编码的命令。
 type RaftExecutor struct {
 	kv RaftKV
 }
@@ -47,8 +53,12 @@ func (e *RaftExecutor) Execute(req Request) resp.Value {
 		return e.del(req.Args)
 	case CmdExists:
 		return e.exists(req.Args)
-	case CmdExpire, CmdTTL, CmdCAS:
-		return resp.Err("ERR command is not supported in raft mode")
+	case CmdExpire:
+		return e.expire(req.Args)
+	case CmdTTL:
+		return e.ttl(req.Args)
+	case CmdCAS:
+		return e.cas(req.Args)
 	case CmdQuit:
 		return resp.Simple("OK")
 	default:
@@ -71,15 +81,45 @@ func (e *RaftExecutor) set(args [][]byte) resp.Value {
 	if len(args) < 2 {
 		return wrongArgs(CmdSet)
 	}
-	if len(args) > 2 {
-		// TTL 需要扩展 Raft 命令编码；先明确拒绝，避免静默忽略 EX/PX。
-		return resp.Err("ERR TTL is not supported in raft mode")
-	}
 	key, value := args[0], args[1]
 	if len(key) == 0 {
 		return errEmptyKey
 	}
-	if err := e.kv.Put(key, value); err != nil {
+
+	var ttl time.Duration
+	hasTTL := false
+	if rest := args[2:]; len(rest) > 0 {
+		if len(rest) != 2 {
+			return errSyntax
+		}
+		n, ok := parseInt(rest[1])
+		if !ok || n <= 0 {
+			return errInvalidExpire
+		}
+		switch strings.ToUpper(string(rest[0])) {
+		case "EX":
+			if n > math.MaxInt64/int64(time.Second) {
+				return errInvalidExpire
+			}
+			ttl = time.Duration(n) * time.Second
+		case "PX":
+			if n > math.MaxInt64/int64(time.Millisecond) {
+				return errInvalidExpire
+			}
+			ttl = time.Duration(n) * time.Millisecond
+		default:
+			return errSyntax
+		}
+		hasTTL = true
+	}
+
+	var err error
+	if hasTTL {
+		err = e.kv.PutWithTTL(key, value, ttl)
+	} else {
+		err = e.kv.Put(key, value)
+	}
+	if err != nil {
 		return raftErrReply(err)
 	}
 	return resp.Simple("OK")
@@ -147,6 +187,77 @@ func (e *RaftExecutor) exists(args [][]byte) resp.Value {
 		}
 	}
 	return resp.Int(found)
+}
+
+func (e *RaftExecutor) expire(args [][]byte) resp.Value {
+	if len(args) != 2 {
+		return wrongArgs(CmdExpire)
+	}
+	if len(args[0]) == 0 {
+		return errEmptyKey
+	}
+	seconds, ok := parseInt(args[1])
+	if !ok {
+		return errInvalidInt
+	}
+	if seconds > math.MaxInt64/int64(time.Second) || seconds < math.MinInt64/int64(time.Second) {
+		return errInvalidExpire
+	}
+	existed, err := e.kv.Expire(args[0], time.Duration(seconds)*time.Second)
+	if err != nil {
+		return raftErrReply(err)
+	}
+	if existed {
+		return resp.Int(1)
+	}
+	return resp.Int(0)
+}
+
+func (e *RaftExecutor) ttl(args [][]byte) resp.Value {
+	if len(args) != 1 {
+		return wrongArgs(CmdTTL)
+	}
+	if len(args[0]) == 0 {
+		return errEmptyKey
+	}
+	ttl, hasExpiry, err := e.kv.TTL(args[0])
+	if errors.Is(err, storage.ErrNotFound) {
+		return resp.Int(-2)
+	}
+	if err != nil {
+		return raftErrReply(err)
+	}
+	if !hasExpiry {
+		return resp.Int(-1)
+	}
+	seconds := int64(ttl / time.Second)
+	if ttl%time.Second != 0 {
+		seconds++
+	}
+	return resp.Int(seconds)
+}
+
+func (e *RaftExecutor) cas(args [][]byte) resp.Value {
+	if len(args) != 3 {
+		return wrongArgs(CmdCAS)
+	}
+	if len(args[0]) == 0 {
+		return errEmptyKey
+	}
+	expectMissing := string(args[1]) == "-"
+	var expected []byte
+	if !expectMissing {
+		expected = append([]byte{}, args[1]...)
+	}
+	value := append([]byte{}, args[2]...)
+	ok, err := e.kv.CAS(args[0], expected, value, expectMissing)
+	if err != nil {
+		return raftErrReply(err)
+	}
+	if ok {
+		return resp.Int(1)
+	}
+	return resp.Int(0)
 }
 
 func raftErrReply(err error) resp.Value {

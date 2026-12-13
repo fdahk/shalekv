@@ -97,4 +97,43 @@ for i in 1 2 3; do
 	fi
 done
 
-echo "PASS: leader=$leader, all three nodes read dist=hello"
+# CAS：leader 上 hello -> world，再校验三节点。
+out=$(printf 'CAS dist hello world\r\n' | nc -w 2 127.0.0.1 "$leader" | tr -d '\r' || true)
+if [[ "$out" != *":1"* ]]; then
+	echo "leader $leader CAS failed: $out" >&2
+	exit 1
+fi
+sleep 0.3
+for i in 1 2 3; do
+	port=$((RESP_BASE + i - 1))
+	out=$(printf 'GET dist\r\n' | nc -w 2 127.0.0.1 "$port" | tr -d '\r' || true)
+	if [[ "$out" != *"world"* ]]; then
+		echo "node $i GET dist after CAS = $out, want world" >&2
+		exit 1
+	fi
+done
+
+# TTL：EX 100 -> TTL 正数；EXPIRE 0 删除。
+out=$(printf 'SET exp v EX 100\r\n' | nc -w 2 127.0.0.1 "$leader" | tr -d '\r' || true)
+if [[ "$out" != *"+OK"* ]]; then
+	echo "leader $leader SET EX failed: $out" >&2
+	exit 1
+fi
+out=$(printf 'TTL exp\r\n' | nc -w 2 127.0.0.1 "$leader" | tr -d '\r' || true)
+ttl=${out#:}
+if [[ "$out" != :* ]] || ! [[ "$ttl" =~ ^[0-9]+$ ]] || [ "$ttl" -le 0 ]; then
+	echo "leader $leader TTL exp = $out" >&2
+	exit 1
+fi
+out=$(printf 'EXPIRE exp 0\r\n' | nc -w 2 127.0.0.1 "$leader" | tr -d '\r' || true)
+if [[ "$out" != *":1"* ]]; then
+	echo "leader $leader EXPIRE exp 0 = $out" >&2
+	exit 1
+fi
+out=$(printf 'EXISTS exp\r\n' | nc -w 2 127.0.0.1 "$leader" | tr -d '\r' || true)
+if [[ "$out" != *":0"* ]]; then
+	echo "leader $leader EXISTS exp after expire = $out" >&2
+	exit 1
+fi
+
+echo "PASS: leader=$leader, dist converged (hello->world), TTL/CAS ok"

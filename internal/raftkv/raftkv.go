@@ -1,9 +1,9 @@
-// Package raftkv 把 storage.Engine 包成 Raft 状态机，提供最小可用的分布式 KV。
+// Package raftkv 把 storage.Engine 包成 Raft 状态机，提供分布式 KV。
 //
 // 当前边界：
 //   - 写：Propose 到 Raft，等待该 log index apply 后返回；
 //   - 读：本地状态机读，可能是 stale read；ReadIndex/Lease Read 后置；
-//   - 只支持 Put/Delete，TTL/Batch/CAS 需要扩展命令编码。
+//   - 支持 Put/Delete/PutWithTTL/Expire/TTL/CAS；Batch 尚未编码。
 package raftkv
 
 import (
@@ -22,11 +22,16 @@ var (
 	ErrInvalidKey = errors.New("raftkv: empty key")
 	// ErrBadCommand 表示 Raft 日志中的命令编码非法。
 	ErrBadCommand = errors.New("raftkv: bad command")
+	// ErrNoResult 表示等待的 apply 结果不存在（通常说明 index 已被清理）。
+	ErrNoResult = errors.New("raftkv: apply result unavailable")
 )
 
 const (
 	cmdPut    byte = 1
 	cmdDelete byte = 2
+	cmdPutTTL byte = 3
+	cmdExpire byte = 4
+	cmdCAS    byte = 5
 )
 
 // KV 是 Raft 状态机 + 本地引擎的组合。
@@ -45,7 +50,7 @@ func New(engine *storage.Engine, cfg raft.Config, st raft.Storage, timeout time.
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	sm := &stateMachine{engine: engine}
+	sm := newStateMachine(engine)
 	node, err := raft.NewRaft(cfg, st, sm)
 	if err != nil {
 		return nil, err
@@ -64,14 +69,8 @@ func (kv *KV) Put(key, value []byte) error {
 	if len(key) == 0 {
 		return ErrInvalidKey
 	}
-	idx, err := kv.node.Propose(encodePut(key, value))
-	if err != nil {
-		return err
-	}
-	if err := kv.node.WaitApplied(idx, kv.timeout); err != nil {
-		return err
-	}
-	return kv.sm.Err()
+	_, err := kv.propose(encodePut(key, value))
+	return err
 }
 
 // Delete 提交一条删除并等待 apply。
@@ -79,14 +78,49 @@ func (kv *KV) Delete(key []byte) error {
 	if len(key) == 0 {
 		return ErrInvalidKey
 	}
-	idx, err := kv.node.Propose(encodeDelete(key))
+	_, err := kv.propose(encodeDelete(key))
+	return err
+}
+
+// PutWithTTL 提交带过期时间的写；ttl<=0 等价于 Delete。
+func (kv *KV) PutWithTTL(key, value []byte, ttl time.Duration) error {
+	if len(key) == 0 {
+		return ErrInvalidKey
+	}
+	if ttl <= 0 {
+		return kv.Delete(key)
+	}
+	_, err := kv.propose(encodePutTTL(key, value, ttl))
+	return err
+}
+
+// Expire 设置 key 的 TTL；ttl<=0 删除 key。返回 key 是否存在。
+func (kv *KV) Expire(key []byte, ttl time.Duration) (bool, error) {
+	if len(key) == 0 {
+		return false, ErrInvalidKey
+	}
+	idx, err := kv.propose(encodeExpire(key, ttl))
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := kv.node.WaitApplied(idx, kv.timeout); err != nil {
-		return err
+	return kv.sm.result(idx)
+}
+
+// CAS 比较并交换；expectMissing 表示 key 必须不存在。
+func (kv *KV) CAS(key, expected, value []byte, expectMissing bool) (bool, error) {
+	if len(key) == 0 {
+		return false, ErrInvalidKey
 	}
-	return kv.sm.Err()
+	idx, err := kv.propose(encodeCAS(key, expected, value, expectMissing))
+	if err != nil {
+		return false, err
+	}
+	return kv.sm.result(idx)
+}
+
+// TTL 读本地状态机；follower 可能落后。
+func (kv *KV) TTL(key []byte) (time.Duration, bool, error) {
+	return kv.engine.TTL(key)
 }
 
 // Get 读本地状态机。注意：这不是线性一致读，follower 可能落后。
@@ -112,10 +146,27 @@ func (kv *KV) Close() error {
 	return nil
 }
 
+func (kv *KV) propose(data []byte) (uint64, error) {
+	idx, err := kv.node.Propose(data)
+	if err != nil {
+		return 0, err
+	}
+	if err := kv.node.WaitApplied(idx, kv.timeout); err != nil {
+		return 0, err
+	}
+	return idx, kv.sm.Err()
+}
+
 type stateMachine struct {
 	engine *storage.Engine
-	mu     sync.Mutex
-	err    error
+
+	mu      sync.Mutex
+	err     error
+	results map[uint64]bool
+}
+
+func newStateMachine(engine *storage.Engine) *stateMachine {
+	return &stateMachine{engine: engine, results: make(map[uint64]bool)}
 }
 
 func (s *stateMachine) Apply(entries []raft.LogEntry) {
@@ -123,24 +174,66 @@ func (s *stateMachine) Apply(entries []raft.LogEntry) {
 		if e.Type != raft.EntryNormal || len(e.Data) == 0 {
 			continue
 		}
-		op, key, value, err := decodeCommand(e.Data)
+		cmd, err := decodeCommand(e.Data)
 		if err != nil {
 			s.setErr(err)
 			return
 		}
-		switch op {
+		ok := false
+		switch cmd.op {
 		case cmdPut:
-			err = s.engine.Put(key, value)
+			err = s.engine.Put(cmd.key, cmd.value)
 		case cmdDelete:
-			err = s.engine.Delete(key)
+			err = s.engine.Delete(cmd.key)
+			ok = true
+		case cmdPutTTL:
+			if cmd.ttl <= 0 {
+				err = s.engine.Delete(cmd.key)
+			} else {
+				err = s.engine.PutWithTTL(cmd.key, cmd.value, cmd.ttl)
+			}
+			ok = true
+		case cmdExpire:
+			ok, err = s.engine.Expire(cmd.key, cmd.ttl)
+		case cmdCAS:
+			ok, err = s.engine.CAS(cmd.key, cmd.expected, cmd.value)
 		default:
-			err = fmt.Errorf("%w: unknown op %d", ErrBadCommand, op)
+			err = fmt.Errorf("%w: unknown op %d", ErrBadCommand, cmd.op)
 		}
 		if err != nil {
 			s.setErr(err)
 			return
+		}
+		s.record(e.Index, ok)
+	}
+}
+
+func (s *stateMachine) record(index uint64, ok bool) {
+	s.mu.Lock()
+	s.results[index] = ok
+	// 只保留最近一段结果，避免长期运行无限增长。等待方超时 5s，
+	// 正常情况下不会落后 2048 条日志。
+	if len(s.results) > 2048 {
+		for idx := range s.results {
+			if idx+2048 < index {
+				delete(s.results, idx)
+			}
 		}
 	}
+	s.mu.Unlock()
+}
+
+func (s *stateMachine) result(index uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return false, s.err
+	}
+	ok, exists := s.results[index]
+	if !exists {
+		return false, fmt.Errorf("%w: index %d", ErrNoResult, index)
+	}
+	return ok, nil
 }
 
 func (s *stateMachine) setErr(err error) {
@@ -157,51 +250,130 @@ func (s *stateMachine) Err() error {
 	return s.err
 }
 
+// command 是 Raft 日志中的命令。expected/expectMissing 只用于 CAS。
+type command struct {
+	op            byte
+	key           []byte
+	value         []byte
+	expected      []byte
+	expectMissing bool
+	ttl           time.Duration
+}
+
 func encodePut(key, value []byte) []byte {
-	out := make([]byte, 0, 1+4+len(key)+4+len(value))
-	out = append(out, cmdPut)
-	out = binary.BigEndian.AppendUint32(out, uint32(len(key)))
-	out = append(out, key...)
-	out = binary.BigEndian.AppendUint32(out, uint32(len(value)))
-	out = append(out, value...)
-	return out
+	out := encodeHeader(cmdPut, key)
+	return appendBytes(out, value)
 }
 
 func encodeDelete(key []byte) []byte {
-	out := make([]byte, 0, 1+4+len(key))
-	out = append(out, cmdDelete)
-	out = binary.BigEndian.AppendUint32(out, uint32(len(key)))
-	out = append(out, key...)
-	return out
+	return encodeHeader(cmdDelete, key)
 }
 
-func decodeCommand(data []byte) (op byte, key, value []byte, err error) {
-	if len(data) < 5 {
-		return 0, nil, nil, fmt.Errorf("%w: short command", ErrBadCommand)
+func encodePutTTL(key, value []byte, ttl time.Duration) []byte {
+	out := encodeHeader(cmdPutTTL, key)
+	out = appendBytes(out, value)
+	return binary.BigEndian.AppendUint64(out, uint64(ttl))
+}
+
+func encodeExpire(key []byte, ttl time.Duration) []byte {
+	out := encodeHeader(cmdExpire, key)
+	return binary.BigEndian.AppendUint64(out, uint64(ttl))
+}
+
+func encodeCAS(key, expected, value []byte, expectMissing bool) []byte {
+	out := encodeHeader(cmdCAS, key)
+	if expectMissing {
+		out = binary.BigEndian.AppendUint32(out, ^uint32(0))
+	} else {
+		out = appendBytes(out, expected)
 	}
-	op = data[0]
+	return appendBytes(out, value)
+}
+
+func encodeHeader(op byte, key []byte) []byte {
+	out := make([]byte, 0, 5+len(key))
+	out = append(out, op)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(key)))
+	return append(out, key...)
+}
+
+func appendBytes(out, b []byte) []byte {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(b)))
+	return append(out, b...)
+}
+
+func decodeCommand(data []byte) (command, error) {
+	if len(data) < 5 {
+		return command{}, fmt.Errorf("%w: short command", ErrBadCommand)
+	}
+	cmd := command{op: data[0]}
 	keyLen := binary.BigEndian.Uint32(data[1:5])
 	if uint64(keyLen) > uint64(len(data)-5) {
-		return 0, nil, nil, fmt.Errorf("%w: key length %d", ErrBadCommand, keyLen)
+		return command{}, fmt.Errorf("%w: key length %d", ErrBadCommand, keyLen)
 	}
-	key = data[5 : 5+keyLen]
+	cmd.key = data[5 : 5+keyLen]
 	rest := data[5+keyLen:]
-	switch op {
+
+	switch cmd.op {
 	case cmdDelete:
 		if len(rest) != 0 {
-			return 0, nil, nil, fmt.Errorf("%w: trailing delete bytes", ErrBadCommand)
+			return command{}, fmt.Errorf("%w: trailing delete bytes", ErrBadCommand)
 		}
-		return op, key, nil, nil
 	case cmdPut:
-		if len(rest) < 4 {
-			return 0, nil, nil, fmt.Errorf("%w: short put", ErrBadCommand)
+		value, tail, err := readBytes(rest)
+		if err != nil || len(tail) != 0 {
+			return command{}, fmt.Errorf("%w: bad put", ErrBadCommand)
 		}
-		valueLen := binary.BigEndian.Uint32(rest[:4])
-		if uint64(valueLen) != uint64(len(rest)-4) {
-			return 0, nil, nil, fmt.Errorf("%w: value length %d", ErrBadCommand, valueLen)
+		cmd.value = value
+	case cmdPutTTL:
+		value, tail, err := readBytes(rest)
+		if err != nil || len(tail) != 8 {
+			return command{}, fmt.Errorf("%w: bad putttl", ErrBadCommand)
 		}
-		return op, key, rest[4:], nil
+		cmd.value = value
+		cmd.ttl = time.Duration(int64(binary.BigEndian.Uint64(tail)))
+	case cmdExpire:
+		if len(rest) != 8 {
+			return command{}, fmt.Errorf("%w: bad expire", ErrBadCommand)
+		}
+		cmd.ttl = time.Duration(int64(binary.BigEndian.Uint64(rest)))
+	case cmdCAS:
+		expected, tail, err := readCASExpected(rest)
+		if err != nil {
+			return command{}, err
+		}
+		value, tail, err := readBytes(tail)
+		if err != nil || len(tail) != 0 {
+			return command{}, fmt.Errorf("%w: bad cas", ErrBadCommand)
+		}
+		cmd.expected = expected
+		cmd.expectMissing = expected == nil
+		cmd.value = value
 	default:
-		return 0, nil, nil, fmt.Errorf("%w: unknown op %d", ErrBadCommand, op)
+		return command{}, fmt.Errorf("%w: unknown op %d", ErrBadCommand, cmd.op)
 	}
+	return cmd, nil
+}
+
+func readBytes(data []byte) ([]byte, []byte, error) {
+	if len(data) < 4 {
+		return nil, nil, fmt.Errorf("%w: short length", ErrBadCommand)
+	}
+	n := binary.BigEndian.Uint32(data[:4])
+	if uint64(n) > uint64(len(data)-4) {
+		return nil, nil, fmt.Errorf("%w: length %d", ErrBadCommand, n)
+	}
+	return data[4 : 4+n], data[4+n:], nil
+}
+
+// readCASExpected 用 0xffffffff 表示“key 必须不存在”。
+func readCASExpected(data []byte) ([]byte, []byte, error) {
+	if len(data) < 4 {
+		return nil, nil, fmt.Errorf("%w: short cas expected", ErrBadCommand)
+	}
+	n := binary.BigEndian.Uint32(data[:4])
+	if n == ^uint32(0) {
+		return nil, data[4:], nil
+	}
+	return readBytes(data)
 }

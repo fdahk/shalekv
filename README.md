@@ -185,7 +185,7 @@ go test ./internal/storage/lsm -bench=. -run '^$'
 make build && make test
 ```
 
-> 当前 `cmd/shalekv` 默认通过 `internal/storage` 操作单机 LSM;加 `-raft-id` 后由 `internal/raftkv` 接管 SET/DEL（GET 为本地读），三节点已端到端验证。分片尚未接入；Raft 模式暂不支持 TTL/EXPIRE/CAS。
+> 当前 `cmd/shalekv` 默认通过 `internal/storage` 操作单机 LSM;加 `-raft-id` 后由 `internal/raftkv` 接管 SET/GET/DEL/EXISTS/EXPIRE/TTL/CAS，三节点已端到端验证。分片尚未接入；Raft 模式暂不支持 Batch/MGET。
 
 ## 诚实声明
 

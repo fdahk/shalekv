@@ -244,25 +244,82 @@ func TestRaftKVRestartReplay(t *testing.T) {
 	}
 }
 
+func TestRaftKVTTLAndCAS(t *testing.T) {
+	c := newTestCluster(t, 1)
+	c.tick(1, 40)
+	c.waitLeader(1)
+	kv := c.nodes[0].kv
+
+	if err := kv.PutWithTTL([]byte("t"), []byte("v"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	ttl, has, err := kv.TTL([]byte("t"))
+	if err != nil || !has || ttl <= 0 || ttl > time.Minute {
+		t.Fatalf("TTL = %v, %v, %v", ttl, has, err)
+	}
+	existed, err := kv.Expire([]byte("t"), time.Second)
+	if err != nil || !existed {
+		t.Fatalf("Expire = %v, %v", existed, err)
+	}
+	ok, err := kv.CAS([]byte("t"), []byte("v"), []byte("v2"), false)
+	if err != nil || !ok {
+		t.Fatalf("CAS success = %v, %v", ok, err)
+	}
+	if got, err := kv.Get([]byte("t")); err != nil || string(got) != "v2" {
+		t.Fatalf("Get after CAS = %q, %v", got, err)
+	}
+	ok, err = kv.CAS([]byte("t"), []byte("wrong"), []byte("v3"), false)
+	if err != nil || ok {
+		t.Fatalf("CAS mismatch = %v, %v", ok, err)
+	}
+	ok, err = kv.CAS([]byte("missing"), nil, []byte("x"), true)
+	if err != nil || !ok {
+		t.Fatalf("CAS missing = %v, %v", ok, err)
+	}
+}
+
 func TestCommandCodec(t *testing.T) {
 	put := encodePut([]byte("k"), []byte("v"))
-	op, key, value, err := decodeCommand(put)
-	if err != nil || op != cmdPut || string(key) != "k" || string(value) != "v" {
-		t.Fatalf("decode put = %d %q %q %v", op, key, value, err)
+	cmd, err := decodeCommand(put)
+	if err != nil || cmd.op != cmdPut || string(cmd.key) != "k" || string(cmd.value) != "v" {
+		t.Fatalf("decode put = %+v, %v", cmd, err)
 	}
 	del := encodeDelete([]byte("k"))
-	op, key, value, err = decodeCommand(del)
-	if err != nil || op != cmdDelete || string(key) != "k" || len(value) != 0 {
-		t.Fatalf("decode delete = %d %q %q %v", op, key, value, err)
+	cmd, err = decodeCommand(del)
+	if err != nil || cmd.op != cmdDelete || string(cmd.key) != "k" || len(cmd.value) != 0 {
+		t.Fatalf("decode delete = %+v, %v", cmd, err)
+	}
+	putTTL := encodePutTTL([]byte("k"), []byte("v"), time.Second)
+	cmd, err = decodeCommand(putTTL)
+	if err != nil || cmd.op != cmdPutTTL || cmd.ttl != time.Second || string(cmd.value) != "v" {
+		t.Fatalf("decode putttl = %+v, %v", cmd, err)
+	}
+	expire := encodeExpire([]byte("k"), -time.Second)
+	cmd, err = decodeCommand(expire)
+	if err != nil || cmd.op != cmdExpire || cmd.ttl != -time.Second {
+		t.Fatalf("decode expire = %+v, %v", cmd, err)
+	}
+	cas := encodeCAS([]byte("k"), []byte("old"), []byte("new"), false)
+	cmd, err = decodeCommand(cas)
+	if err != nil || cmd.op != cmdCAS || string(cmd.expected) != "old" || string(cmd.value) != "new" || cmd.expectMissing {
+		t.Fatalf("decode cas = %+v, %v", cmd, err)
+	}
+	casMissing := encodeCAS([]byte("k"), nil, []byte("new"), true)
+	cmd, err = decodeCommand(casMissing)
+	if err != nil || !cmd.expectMissing || len(cmd.value) != 3 {
+		t.Fatalf("decode cas missing = %+v, %v", cmd, err)
 	}
 	for _, bad := range [][]byte{
 		nil,
 		{cmdPut, 0, 0, 0},
 		{cmdPut, 0, 0, 0, 1, 'k'},
 		{cmdDelete, 0, 0, 0, 1, 'k', 'x'},
+		{cmdPutTTL, 0, 0, 0, 1, 'k'},
+		{cmdExpire, 0, 0, 0, 1, 'k'},
+		{cmdCAS, 0, 0, 0, 1, 'k'},
 		{99, 0, 0, 0, 0},
 	} {
-		if _, _, _, err := decodeCommand(bad); !errors.Is(err, ErrBadCommand) {
+		if _, err := decodeCommand(bad); !errors.Is(err, ErrBadCommand) {
 			t.Fatalf("decode %x = %v, want ErrBadCommand", bad, err)
 		}
 	}

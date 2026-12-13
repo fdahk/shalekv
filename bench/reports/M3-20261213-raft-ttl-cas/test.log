@@ -1,0 +1,22 @@
+== raftkv ==
+=== RUN   TestRaftKVTTLAndCAS
+--- PASS: TestRaftKVTTLAndCAS (0.14s)
+=== RUN   TestCommandCodec
+--- PASS: TestCommandCodec (0.00s)
+PASS
+ok  	shalekv/internal/raftkv	1.549s
+== command ==
+=== RUN   TestRaftExecutorBasic
+--- PASS: TestRaftExecutorBasic (0.00s)
+=== RUN   TestRaftExecutorTTLAndCAS
+--- PASS: TestRaftExecutorTTLAndCAS (0.00s)
+=== RUN   TestRaftExecutorNotLeader
+--- PASS: TestRaftExecutorNotLeader (0.00s)
+=== RUN   TestRaftExecutorErrors
+--- PASS: TestRaftExecutorErrors (0.00s)
+=== RUN   TestRaftExecutorDeleteMissing
+--- PASS: TestRaftExecutorDeleteMissing (0.00s)
+PASS
+ok  	shalekv/internal/command	1.377s
+== 3-process e2e ==
+PASS: leader=7502, dist converged (hello->world), TTL/CAS ok
