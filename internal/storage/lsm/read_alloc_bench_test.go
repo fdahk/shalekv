@@ -45,6 +45,65 @@ func TestDecodeBlockToReuse(t *testing.T) {
 	}
 }
 
+// TestEncodeBlockToReuse 验证 block 编码缓冲复用的正确性。
+func TestEncodeBlockToReuse(t *testing.T) {
+	entries := []kvEntry{
+		{key: makeInternalKey([]byte("a"), 1, kindPut), value: []byte("1")},
+		{key: makeInternalKey([]byte("b"), 2, kindPut), value: []byte("2")},
+	}
+	want := encodeBlock(entries)
+
+	buf := make([]byte, 0, 256)
+	buf = append(buf, 'x', 'y')
+	got := encodeBlockTo(buf[:0], entries)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("encodeBlockTo reuse = %x, want %x", got, want)
+	}
+
+	small := make([]byte, 0, 1)
+	got2 := encodeBlockTo(small, entries)
+	if !bytes.Equal(got2, want) {
+		t.Fatalf("encodeBlockTo grow = %x, want %x", got2, want)
+	}
+}
+
+func benchBlockEntries() []kvEntry {
+	entries := make([]kvEntry, 32)
+	for i := range entries {
+		entries[i] = kvEntry{
+			key:   makeInternalKey(fmt.Appendf(nil, "key:%04d", i), uint64(i+1), kindPut),
+			value: bytes.Repeat([]byte("v"), 100),
+		}
+	}
+	return entries
+}
+
+// BenchmarkEncodeBlockAlloc 是原路径：每个 block 分配一块新缓冲。
+func BenchmarkEncodeBlockAlloc(b *testing.B) {
+	entries := benchBlockEntries()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if len(encodeBlock(entries)) == 0 {
+			b.Fatal("empty block")
+		}
+	}
+}
+
+// BenchmarkEncodeBlockReuse 是 tableWriter 路径：复用同一块缓冲。
+func BenchmarkEncodeBlockReuse(b *testing.B) {
+	entries := benchBlockEntries()
+	buf := make([]byte, 0, 4096)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf = encodeBlockTo(buf[:0], entries)
+		if len(buf) == 0 {
+			b.Fatal("empty block")
+		}
+	}
+}
+
 // BenchmarkGetPointAllocs 测点查热路径分配。数据先 Flush 到 SST，避免 memtable
 // 命中；block cache 设 8MiB，尽量让后续 Get 走缓存，只观察解码/返回拷贝。
 func BenchmarkGetPointAllocs(b *testing.B) {

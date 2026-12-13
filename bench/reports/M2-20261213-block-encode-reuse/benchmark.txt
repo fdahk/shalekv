@@ -1,0 +1,12 @@
+goos: darwin
+goarch: arm64
+pkg: shalekv/internal/storage/lsm
+cpu: Apple M5 Pro
+BenchmarkEncodeBlockAlloc-18    	  965170	      1240 ns/op	   12448 B/op	      10 allocs/op
+BenchmarkEncodeBlockAlloc-18    	 1000000	      1210 ns/op	   12448 B/op	      10 allocs/op
+BenchmarkEncodeBlockAlloc-18    	  978692	      1223 ns/op	   12448 B/op	      10 allocs/op
+BenchmarkEncodeBlockReuse-18    	 6935145	       172.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkEncodeBlockReuse-18    	 6926229	       172.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkEncodeBlockReuse-18    	 6935062	       172.8 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	shalekv/internal/storage/lsm	8.419s

@@ -29,7 +29,14 @@ type kvEntry struct {
 }
 
 func encodeBlock(entries []kvEntry) []byte {
-	var out []byte
+	return encodeBlockTo(nil, entries)
+}
+
+// encodeBlockTo 把 entries 编码到 dst 中，容量足够时复用。
+// flush/compaction 的 tableWriter 会为每个输出 block 复用同一块 buffer；
+// writeBlock 是同步写，返回后 data 可以安全复用。
+func encodeBlockTo(dst []byte, entries []kvEntry) []byte {
+	out := dst[:0]
 	for _, e := range entries {
 		out = binary.AppendUvarint(out, uint64(len(e.key)))
 		out = append(out, e.key...)

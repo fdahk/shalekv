@@ -36,6 +36,10 @@ type tableWriter struct {
 	smallest []byte
 	largest  []byte
 	finished bool
+
+	// blockBuf 复用于同一个 writer 的每个输出 block，减少 flush/compaction
+	// 期间的 block 编码分配。writeBlock 同步写完，返回后可安全覆盖。
+	blockBuf []byte
 }
 
 func newTableWriter(dir string, fileNum uint64, opts Options) (*tableWriter, error) {
@@ -45,11 +49,12 @@ func newTableWriter(dir string, fileNum uint64, opts Options) (*tableWriter, err
 		return nil, err
 	}
 	return &tableWriter{
-		path:    path,
-		fileNum: fileNum,
-		opts:    opts,
-		f:       f,
-		bw:      bufio.NewWriterSize(f, 64<<10),
+		path:     path,
+		fileNum:  fileNum,
+		opts:     opts,
+		f:        f,
+		bw:       bufio.NewWriterSize(f, 64<<10),
+		blockBuf: make([]byte, 0, opts.BlockSize),
 	}, nil
 }
 
@@ -76,7 +81,8 @@ func (w *tableWriter) flushBlock() error {
 	if len(w.cur) == 0 {
 		return nil
 	}
-	data := encodeBlock(w.cur)
+	data := encodeBlockTo(w.blockBuf[:0], w.cur)
+	w.blockBuf = data
 	offset := w.offset
 	n, err := writeBlock(w.bw, data)
 	if err != nil {
