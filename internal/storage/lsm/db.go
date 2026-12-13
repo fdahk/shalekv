@@ -532,9 +532,18 @@ func (db *DB) writeLocked(b *Batch) (writeTicket, error) {
 		}
 	}
 	base := db.lastSeq.Load() + 1
-	payload := encodeBatch(base, b.ops)
+	// 复用 WAL batch 编码缓冲。坑点：只有 append 同步写完，payload 才能
+	// 放回池；如果以后 WAL 改成异步队列，必须改成拷贝或引用计数。
+	bufp := batchBufferPool.Get().(*[]byte)
+	payload := encodeBatchTo((*bufp)[:0], base, b.ops)
+	walBytes := uint64(len(payload) + 8)
 	w := db.wal
 	offset, err := w.append(payload)
+	// 先保存长度再回池：回池后底层数组可能被其他 goroutine 复用。
+	if cap(payload) <= maxPooledBatchBuffer {
+		*bufp = payload
+		batchBufferPool.Put(bufp)
+	}
 	if err != nil {
 		// WAL 可能只写了半条记录；继续追加会让后续记录接在坏记录后面，
 		// 恢复时被截断。这里直接把 DB 标记为后台错误，停止后续写。
@@ -554,7 +563,7 @@ func (db *DB) writeLocked(b *Batch) (writeTicket, error) {
 		}
 	}
 	db.logicalWriteBytes.Add(logical)
-	db.walBytes.Add(uint64(len(payload) + 8))
+	db.walBytes.Add(walBytes)
 
 	mem := db.mem.Load()
 	for i, op := range b.ops {

@@ -3,8 +3,25 @@ package lsm
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"time"
 )
+
+// batchBufferPool 复用 WAL batch 编码缓冲，降低 Put 热路径的堆分配。
+//
+// 坑点：只有 WAL append 是同步写，payload 在 append 返回后才能放回池；
+// 如果以后把 WAL 改成异步队列/后台 flush，payload 可能仍被队列引用，
+// 那时必须改成“引用计数/拷贝”，不能直接复用。
+var batchBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 256)
+		return &buf
+	},
+}
+
+// maxPooledBatchBuffer 限制回池缓冲的最大容量，避免一次超大 batch
+// 把大块内存长期留在 sync.Pool 里。
+const maxPooledBatchBuffer = 1 << 20
 
 type batchOp struct {
 	kind     byte
@@ -54,11 +71,22 @@ func appendU32(dst []byte, v uint32) []byte {
 // encodeBatch 序列化一个 batch。序列号是隐式的：第一条 op 用 baseSeq，
 // 第二条用 baseSeq+1，依此类推。
 func encodeBatch(baseSeq uint64, ops []batchOp) []byte {
+	return encodeBatchTo(nil, baseSeq, ops)
+}
+
+// encodeBatchTo 把 batch 编码到 dst 中，容量足够时复用 dst。
+// 编码逻辑与 encodeBatch 完全一致，区别只是是否分配新缓冲。
+func encodeBatchTo(dst []byte, baseSeq uint64, ops []batchOp) []byte {
 	size := 12
 	for _, op := range ops {
 		size += 1 + 8 + len(op.key) + len(op.rawValue())
 	}
-	out := make([]byte, 0, size)
+	if cap(dst) < size {
+		dst = make([]byte, 0, size)
+	} else {
+		dst = dst[:0]
+	}
+	out := dst
 	out = binary.BigEndian.AppendUint64(out, baseSeq)
 	out = appendU32(out, uint32(len(ops)))
 	for _, op := range ops {
