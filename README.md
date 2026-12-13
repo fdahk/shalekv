@@ -164,6 +164,15 @@ cd bench/compare && go run . -keys 100000 -ops 100000 -sync-ops 3000 -sync both 
 # 读/写放大与维护停顿（直接调用引擎）
 go run ./bench/amplification -keys 100000 -value-size 16 -gets 1000 -memtable-mb 1 -flush -compact
 
+# 三节点 Raft RESP 集群（每个节点一个终端；下面以 node1 为例）
+./shalekv -dir ./data/n1 -addr 127.0.0.1:7501 \
+  -raft-id 1 -raft-listen 127.0.0.1:8501 \
+  -raft-peers 1=127.0.0.1:8501,2=127.0.0.1:8502,3=127.0.0.1:8503 \
+  -raft-tick 20ms serve
+
+# 自动启动 3 进程、选主、写入并校验三节点读取
+./scripts/raft-cluster-test.sh
+
 # 崩溃恢复验证（kill -9 后重启并逐 key 校验）
 KEYS=2000 SYNC=interval ./scripts/crash-test.sh
 
@@ -176,7 +185,7 @@ go test ./internal/storage/lsm -bench=. -run '^$'
 make build && make test
 ```
 
-> 当前 `cmd/shalekv` 通过 `internal/storage` 门面操作单机 LSM 引擎;RESP 兼容层已接入;Raft/raftkv 已有独立包与 TCP 测试,但尚未接入 `serve` 的请求路由,分片也未接入。
+> 当前 `cmd/shalekv` 默认通过 `internal/storage` 操作单机 LSM;加 `-raft-id` 后由 `internal/raftkv` 接管 SET/DEL（GET 为本地读），三节点已端到端验证。分片尚未接入；Raft 模式暂不支持 TTL/EXPIRE/CAS。
 
 ## 诚实声明
 

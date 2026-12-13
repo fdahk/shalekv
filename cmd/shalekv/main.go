@@ -19,6 +19,11 @@ func main() {
 	syncMode := flag.String("sync", "interval", "WAL sync mode: always|interval|never")
 	syncWindow := flag.Duration("sync-window", 0, "group-commit wait window before fsync (e.g. 500us)")
 	addr := flag.String("addr", "127.0.0.1:6379", "RESP listen address for the serve command")
+	raftID := flag.Uint64("raft-id", 0, "Raft node ID; 0 disables Raft mode")
+	raftListen := flag.String("raft-listen", "", "Raft TCP listen address (default: peers[self])")
+	raftPeers := flag.String("raft-peers", "", "comma-separated peers, e.g. 1=127.0.0.1:7001,2=127.0.0.1:7002")
+	raftDir := flag.String("raft-dir", "", "Raft state dir (default: <dir>/raft)")
+	raftTick := flag.Duration("raft-tick", 50*time.Millisecond, "Raft tick interval")
 	flag.Parse()
 
 	opts := storage.Options{
@@ -45,6 +50,20 @@ func main() {
 		if len(args) != 1 {
 			fmt.Fprintln(os.Stderr, "usage: shalekv [flags] serve")
 			os.Exit(2)
+		}
+		if *raftID > 0 {
+			if err := serveRaft(db, *addr, raftServeOptions{
+				ID:      *raftID,
+				Listen:  *raftListen,
+				Peers:   *raftPeers,
+				Dir:     *raftDir,
+				DataDir: *dir,
+				Tick:    *raftTick,
+			}); err != nil {
+				fmt.Fprintln(os.Stderr, "serve raft:", err)
+				os.Exit(1)
+			}
+			return
 		}
 		if err := serve(db, *addr); err != nil {
 			fmt.Fprintln(os.Stderr, "serve:", err)

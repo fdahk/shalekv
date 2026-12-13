@@ -1,0 +1,25 @@
+== command tests ==
+=== RUN   TestParseRaftPeersSingle
+--- PASS: TestParseRaftPeersSingle (0.00s)
+=== RUN   TestParseRaftPeersSpec
+--- PASS: TestParseRaftPeersSpec (0.00s)
+=== RUN   TestParseRaftPeersAddsSelf
+--- PASS: TestParseRaftPeersAddsSelf (0.00s)
+=== RUN   TestParseRaftPeersErrors
+--- PASS: TestParseRaftPeersErrors (0.00s)
+PASS
+ok  	shalekv/cmd/shalekv	0.129s
+=== RUN   TestRaftExecutorBasic
+--- PASS: TestRaftExecutorBasic (0.00s)
+=== RUN   TestRaftExecutorRejectsTTL
+--- PASS: TestRaftExecutorRejectsTTL (0.00s)
+=== RUN   TestRaftExecutorNotLeader
+--- PASS: TestRaftExecutorNotLeader (0.00s)
+=== RUN   TestRaftExecutorErrors
+--- PASS: TestRaftExecutorErrors (0.00s)
+=== RUN   TestRaftExecutorFakeDeleteNotFound
+--- PASS: TestRaftExecutorFakeDeleteNotFound (0.00s)
+PASS
+ok  	shalekv/internal/command	0.230s
+== 3-process e2e ==
+PASS: leader=7502, all three nodes read dist=hello

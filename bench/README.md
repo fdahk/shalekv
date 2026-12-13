@@ -34,3 +34,4 @@
 | M3 | [Raft-backed KV](reports/M3-20261213-raftkv.md) | 2026-12-13 | Put 复制到三节点；follower 拒绝写；failover 后旧值不丢 |
 | M3 | [线性读屏障](reports/M3-20261213-linearizable-read.md) | 2026-12-13 | leader noop 屏障读；follower 返回 ErrNotLeader |
 | M3 | [TCP transport](reports/M3-20261213-tcp-transport.md) | 2026-12-13 | 三节点真实 TCP 选主并复制 Put；并发写帧无交错 |
+| M3 | [Raft RESP](reports/M3-20261213-raft-resp.md) | 2026-12-13 | 三进程 RESP 集群 leader 写、三节点读通过；TTL/CAS 明确拒绝 |
