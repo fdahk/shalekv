@@ -1,8 +1,10 @@
 package raft
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -16,6 +18,16 @@ var (
 	ErrTimeout = errors.New("raft: timeout")
 	// ErrNoSnapshotter 表示状态机不支持 Snapshot/Restore。
 	ErrNoSnapshotter = errors.New("raft: state machine does not implement Snapshotter")
+	// ErrConfChangePending 表示已有成员变更未完成。
+	ErrConfChangePending = errors.New("raft: membership change already in progress")
+	// ErrPeerExists 表示节点已经在集群中。
+	ErrPeerExists = errors.New("raft: peer already exists")
+	// ErrPeerNotFound 表示节点不在集群中。
+	ErrPeerNotFound = errors.New("raft: peer not found")
+	// ErrRemoveSelf 表示暂不支持移除 leader 自身。
+	ErrRemoveSelf = errors.New("raft: removing leader itself is not supported")
+	// ErrLastPeer 表示不能移除最后一个节点。
+	ErrLastPeer = errors.New("raft: cannot remove the last peer")
 )
 
 // Snapshotter 是可选能力：状态机可以导出/恢复一份快照。
@@ -37,7 +49,8 @@ type StateMachine interface {
 //
 // 设计边界：
 //   - 已实现选举、日志复制、commit/apply、快照/日志压缩、InstallSnapshot；
-//   - 成员变更、ReadIndex/Lease Read 后置；
+//   - 已实现单步成员增删（无 joint consensus，一次一个，禁止移除自身）；
+//   - ReadIndex/Lease Read 后置；
 //   - 消息通过 ReadMessages 取出，由驱动方负责网络发送；测试用内存网络泵；
 //   - 持久化通过 Storage，Append/SaveHardState/SaveSnapshot 返回即已 fsync。
 //
@@ -47,6 +60,8 @@ type Raft struct {
 	cfg       Config
 	storage   Storage
 	sm        StateMachine
+	peers     []uint64
+	changing  bool
 	state     State
 	term      uint64
 	votedFor  uint64
@@ -91,6 +106,15 @@ func NewRaft(cfg Config, storage Storage, sm StateMachine) (*Raft, error) {
 		cfg.HeartbeatTick = 1
 	}
 	cfg.Peers = normalizePeers(cfg.ID, cfg.Peers)
+	peers, err := storage.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if len(peers) == 0 {
+		peers = cfg.Peers
+	}
+	peers = normalizePeers(cfg.ID, peers)
+	cfg.Peers = peers
 	if sm == nil {
 		sm = noopStateMachine{}
 	}
@@ -112,6 +136,7 @@ func NewRaft(cfg Config, storage Storage, sm StateMachine) (*Raft, error) {
 		cfg:       cfg,
 		storage:   storage,
 		sm:        sm,
+		peers:     peers,
 		state:     Follower,
 		term:      hs.Term,
 		votedFor:  hs.VotedFor,
@@ -152,7 +177,25 @@ func normalizePeers(id uint64, peers []uint64) []uint64 {
 	return out
 }
 
-func (r *Raft) quorum() int { return len(r.cfg.Peers)/2 + 1 }
+func (r *Raft) quorum() int { return len(r.peers)/2 + 1 }
+
+func (r *Raft) hasPeerLocked(id uint64) bool {
+	for _, p := range r.peers {
+		if p == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Peers 返回当前成员列表的副本。
+func (r *Raft) Peers() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]uint64, len(r.peers))
+	copy(out, r.peers)
+	return out
+}
 
 // State 返回当前角色。
 func (r *Raft) State() State {
@@ -209,7 +252,7 @@ func (r *Raft) Tick() {
 		r.heartbeat++
 		if r.heartbeat >= r.cfg.HeartbeatTick {
 			r.heartbeat = 0
-			for _, p := range r.cfg.Peers {
+			for _, p := range r.peers {
 				if p != r.cfg.ID {
 					r.sendAppend(p)
 				}
@@ -270,6 +313,73 @@ func (r *Raft) Propose(data []byte) (uint64, error) {
 	return r.appendEntry(EntryNormal, data)
 }
 
+type confChange struct {
+	ID  uint64 `json:"id"`
+	Add bool   `json:"add"`
+}
+
+// ChangeMembership 发起一次单节点增删。
+//
+// 重要限制：这是教学用的单步成员变更，没有 joint consensus；同一时刻只允许
+// 一个变更，且不支持移除 leader 自身。生产级实现应使用联合共识/learner。
+func (r *Raft) ChangeMembership(id uint64, add bool, timeout time.Duration) error {
+	r.mu.Lock()
+	if r.stopped {
+		r.mu.Unlock()
+		return ErrStopped
+	}
+	if r.err != nil {
+		err := r.err
+		r.mu.Unlock()
+		return err
+	}
+	if r.state != Leader {
+		r.mu.Unlock()
+		return ErrNotLeader
+	}
+	if id == 0 {
+		r.mu.Unlock()
+		return errors.New("raft: peer ID must be non-zero")
+	}
+	if r.changing {
+		r.mu.Unlock()
+		return ErrConfChangePending
+	}
+	if add {
+		if r.hasPeerLocked(id) {
+			r.mu.Unlock()
+			return ErrPeerExists
+		}
+	} else {
+		if id == r.cfg.ID {
+			r.mu.Unlock()
+			return ErrRemoveSelf
+		}
+		if !r.hasPeerLocked(id) {
+			r.mu.Unlock()
+			return ErrPeerNotFound
+		}
+		if len(r.peers) <= 1 {
+			r.mu.Unlock()
+			return ErrLastPeer
+		}
+	}
+	data, err := json.Marshal(confChange{ID: id, Add: add})
+	if err != nil {
+		r.mu.Unlock()
+		return err
+	}
+	r.changing = true
+	idx, err := r.appendEntry(EntryConfChange, data)
+	if err != nil {
+		r.changing = false
+		r.mu.Unlock()
+		return err
+	}
+	r.mu.Unlock()
+	return r.WaitApplied(idx, timeout)
+}
+
 // Stop 标记节点停止；Storage 由调用方关闭。
 func (r *Raft) Stop() {
 	r.mu.Lock()
@@ -278,6 +388,9 @@ func (r *Raft) Stop() {
 }
 
 func (r *Raft) startElection() {
+	if !r.hasPeerLocked(r.cfg.ID) {
+		return
+	}
 	r.state = Candidate
 	r.term++
 	r.votedFor = r.cfg.ID
@@ -289,7 +402,7 @@ func (r *Raft) startElection() {
 		return
 	}
 	last, lastTerm := r.lastLog()
-	for _, p := range r.cfg.Peers {
+	for _, p := range r.peers {
 		if p != r.cfg.ID {
 			r.send(Message{Type: MsgVote, To: p, Term: r.term, LogIndex: last, LogTerm: lastTerm})
 		}
@@ -303,13 +416,14 @@ func (r *Raft) becomeLeader() {
 	r.state = Leader
 	r.leader = r.cfg.ID
 	r.heartbeat = 0
+	r.changing = false
 	last, err := r.storage.LastIndex()
 	if err != nil {
 		r.err = err
 		return
 	}
-	r.progress = make(map[uint64]*Progress, len(r.cfg.Peers))
-	for _, p := range r.cfg.Peers {
+	r.progress = make(map[uint64]*Progress, len(r.peers))
+	for _, p := range r.peers {
 		if p == r.cfg.ID {
 			r.progress[p] = &Progress{Match: last, Next: last + 1, State: Replicate}
 		} else {
@@ -334,6 +448,7 @@ func (r *Raft) becomeFollower(term, leader uint64) {
 	r.leader = leader
 	r.votes = nil
 	r.progress = nil
+	r.changing = false
 	r.resetElection()
 }
 
@@ -381,7 +496,7 @@ func (r *Raft) appendEntry(typ EntryType, data []byte) (uint64, error) {
 		p.Match = e.Index
 		p.Next = e.Index + 1
 	}
-	for _, p := range r.cfg.Peers {
+	for _, p := range r.peers {
 		if p != r.cfg.ID {
 			r.sendAppend(p)
 		}
@@ -450,7 +565,7 @@ func (r *Raft) send(msg Message) {
 }
 
 func (r *Raft) handleVote(msg Message) {
-	if msg.Term < r.term {
+	if msg.Term < r.term || !r.hasPeerLocked(msg.From) {
 		r.send(Message{Type: MsgVoteResp, To: msg.From, Term: r.term})
 		return
 	}
@@ -474,7 +589,7 @@ func (r *Raft) handleVoteResp(msg Message) {
 	if r.state != Candidate || msg.Term != r.term {
 		return
 	}
-	if msg.Success {
+	if msg.Success && r.hasPeerLocked(msg.From) {
 		r.votes[msg.From] = true
 	}
 	if len(r.votes) >= r.quorum() {
@@ -665,7 +780,7 @@ func (r *Raft) advanceCommit() {
 				return
 			}
 			r.applyCommitted()
-			for _, p := range r.cfg.Peers {
+			for _, p := range r.peers {
 				if p != r.cfg.ID {
 					r.sendAppend(p)
 				}
@@ -673,6 +788,52 @@ func (r *Raft) advanceCommit() {
 			return
 		}
 	}
+}
+
+func (r *Raft) applyConfChangeLocked(data []byte) error {
+	var cc confChange
+	if err := json.Unmarshal(data, &cc); err != nil {
+		return fmt.Errorf("raft: decode conf change: %w", err)
+	}
+	if cc.ID == 0 {
+		return errors.New("raft: conf change with zero peer ID")
+	}
+	if cc.Add {
+		if !r.hasPeerLocked(cc.ID) {
+			r.peers = append(r.peers, cc.ID)
+			sort.Slice(r.peers, func(i, j int) bool { return r.peers[i] < r.peers[j] })
+			if err := r.storage.SaveConfig(r.peers); err != nil {
+				return err
+			}
+			if r.state == Leader {
+				last, err := r.storage.LastIndex()
+				if err != nil {
+					return err
+				}
+				r.progress[cc.ID] = &Progress{Next: last + 1, State: Probe}
+				r.sendAppend(cc.ID)
+			}
+		}
+	} else {
+		if cc.ID == r.cfg.ID {
+			// ChangeMembership 已经禁止移除 leader 自身；这里防御旧日志。
+			r.state = Follower
+			r.leader = 0
+		}
+		out := r.peers[:0]
+		for _, p := range r.peers {
+			if p != cc.ID {
+				out = append(out, p)
+			}
+		}
+		r.peers = out
+		delete(r.progress, cc.ID)
+		if err := r.storage.SaveConfig(r.peers); err != nil {
+			return err
+		}
+	}
+	r.changing = false
+	return nil
 }
 
 func (r *Raft) applyCommitted() {
@@ -684,7 +845,21 @@ func (r *Raft) applyCommitted() {
 		r.err = err
 		return
 	}
-	r.sm.Apply(entries)
+	var normal []LogEntry
+	for _, e := range entries {
+		switch e.Type {
+		case EntryConfChange:
+			if err := r.applyConfChangeLocked(e.Data); err != nil {
+				r.err = err
+				return
+			}
+		case EntryNormal, EntryNoop:
+			normal = append(normal, e)
+		}
+	}
+	if len(normal) > 0 {
+		r.sm.Apply(normal)
+	}
 	r.applied = r.commit
 	// 广播 applied 变化：关闭旧 channel，等待者被唤醒后重新检查 applied。
 	close(r.applyCh)

@@ -32,6 +32,8 @@ type Storage interface {
 	LoadHardState() (HardState, error)
 	SaveSnapshot(Snapshot) error
 	LoadSnapshot() (Snapshot, error)
+	SaveConfig(peers []uint64) error
+	LoadConfig() ([]uint64, error)
 	Close() error
 }
 
@@ -47,6 +49,7 @@ type DiskStorage struct {
 	logPath      string
 	hardPath     string
 	snapshotPath string
+	configPath   string
 	f            *os.File
 	entries      []LogEntry
 	size         int64 // 日志文件中有效字节数
@@ -70,6 +73,7 @@ func OpenStorage(dir string) (*DiskStorage, error) {
 		logPath:      filepath.Join(dir, "raft.log"),
 		hardPath:     filepath.Join(dir, "raft.hardstate"),
 		snapshotPath: filepath.Join(dir, "raft.snapshot"),
+		configPath:   filepath.Join(dir, "raft.config"),
 	}
 	if err := s.loadSnapshotLocked(); err != nil {
 		return nil, err
@@ -541,6 +545,67 @@ func (s *DiskStorage) compactLocked(index uint64) error {
 	}
 	s.entries = s.entries[drop:]
 	return s.rewriteLocked(s.entries)
+}
+
+// SaveConfig 原子持久化成员列表。成员变更必须与日志提交一起生效，
+// 重启时优先读这里；若文件落后，已提交的 ConfChange 会在启动重放时修正。
+func (s *DiskStorage) SaveConfig(peers []uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	payload, err := json.Marshal(struct {
+		Peers []uint64 `json:"peers"`
+	}{Peers: peers})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.configPath, payload, s.dir)
+}
+
+// LoadConfig 返回持久化的成员列表；没有配置时返回 nil。
+func (s *DiskStorage) LoadConfig() ([]uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	payload, err := os.ReadFile(s.configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var cfg struct {
+		Peers []uint64 `json:"peers"`
+	}
+	if err := json.Unmarshal(payload, &cfg); err != nil {
+		return nil, fmt.Errorf("%w: config: %v", ErrCorruptLog, err)
+	}
+	return cfg.Peers, nil
+}
+
+func writeFileAtomic(path string, payload []byte, dir string) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := writeFull(f, payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDir(dir)
 }
 
 // SaveHardState 原子写 HardState。必须先于任何依赖它的消息发送。

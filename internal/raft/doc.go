@@ -1,8 +1,8 @@
 // Package raft 将实现 shalekv 自研的 Raft 共识核心。
 //
 // 状态：持久化日志/HardState、选举、日志复制、commit/apply、快照/日志压缩、
-// InstallSnapshot、TCP transport、读屏障已可用；成员变更、ReadIndex/Lease Read
-// 仍待补。
+// InstallSnapshot、TCP transport、读屏障、单步成员增删已可用；
+// 联合共识/learner、ReadIndex/Lease Read 仍待补。
 //
 // 规划的文件划分与 docs/技术文档/Raft/00-Raft实现总览与对比.md 对齐：
 //

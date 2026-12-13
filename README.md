@@ -55,7 +55,7 @@ internal/
   command/            命令层:PING/SET/GET/DEL/EXISTS/EXPIRE/TTL/CAS(已可用,M1a)
   storage/            存储内核门面:Open/Options/错误/统计(已可用)
     lsm/              LSM 引擎:WAL/MemTable/SSTable/compaction/Bloom/块缓存
-  raft/               分布式层:Raft 持久化/选举/复制/快照/TCP transport(已可用);成员变更待补
+  raft/               分布式层:Raft 持久化/选举/复制/快照/TCP/单步成员变更(已可用);联合共识待补
   raftkv/             Raft-backed KV:Put/Delete/线性读屏障(已可用,M3)
   shard/              分片路由:一致性哈希(占位,M4)
   app/                应用层:seckill/rank/lock/syncer/dfs(占位,M2.5+)
@@ -71,7 +71,7 @@ docs/                 规划、技术文档与方向分析
 ## 特性
 
 - **自研存储内核**:最简 LSM → 完整 LSM(分层 compaction、Bloom Filter、块缓存)——全部手写,不引现成引擎;Bitcask 仅作概念对照,不设实现里程碑;
-- **自研 Raft 共识**:选举、日志复制、快照/日志压缩、TCP transport、读屏障已可用;成员变更待补;
+- **自研 Raft 共识**:选举、日志复制、快照/日志压缩、TCP transport、读屏障、单步成员增删已可用;联合共识/learner 待补;
 - **Redis RESP 协议兼容**(核心子集):自研 RESP2 编解码 + TCP 服务,PING/SET/GET/DEL/EXISTS/EXPIRE/TTL/CAS 可经 `redis-cli` 或任意 RESP 客户端直接操作;
 - **量化验证体系**:每个里程碑产出压测报告 / 对比报告 / 故障注入报告——「能跑」不算完成;
 - **业务应用层**:基于自研引擎的秒杀(CAS 预扣 + 限流)与租约式分布式锁,证明引擎能力能落地;
@@ -105,7 +105,7 @@ docs/                 规划、技术文档与方向分析
 | M1b | 完整 LSM(compaction/Bloom/块缓存) | 可观测性完成(读/写放大/停顿);group commit/并发调优待补 |
 | M2 | 并发优化 + GC 实验报告 | group commit 完成(7.18×);对象池/GC/并发扩展待补 |
 | M2.5 | 业务应用模块(秒杀/排行榜/分布式锁) | 计划中 |
-| M3 | Raft 完整实现 + 故障注入 | 持久化/选举/复制/快照/TCP/KV 已落地;成员变更/chaos 待补 |
+| M3 | Raft 完整实现 + 故障注入 | 持久化/选举/复制/快照/TCP/KV/单步成员变更已落地;联合共识/网络分区 chaos 待补 |
 | M4 | 分片 + TTL + K8s 部署 | 计划中 |
 
 ## 技术文档

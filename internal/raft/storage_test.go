@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -293,5 +294,26 @@ func TestStorageSnapshotCorrupt(t *testing.T) {
 	}
 	if _, err := OpenStorage(dir); !errors.Is(err, ErrCorruptLog) {
 		t.Fatalf("OpenStorage corrupt snapshot = %v, want ErrCorruptLog", err)
+	}
+}
+
+func TestStorageConfigRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStorage(t, dir)
+	got, err := s.LoadConfig()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("initial config = %v, %v", got, err)
+	}
+	want := []uint64{1, 2, 3}
+	if err := s.SaveConfig(want); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	s = openTestStorage(t, dir)
+	defer s.Close()
+	got, err = s.LoadConfig()
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("config after restart = %v, %v, want %v", got, err, want)
 	}
 }

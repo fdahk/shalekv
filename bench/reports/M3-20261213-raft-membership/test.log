@@ -1,0 +1,10 @@
+== config ==
+=== RUN   TestStorageConfigRoundTrip
+--- PASS: TestStorageConfigRoundTrip (0.02s)
+PASS
+ok  	shalekv/internal/raft	1.408s
+== membership ==
+=== RUN   TestRaftMembershipChange
+--- PASS: TestRaftMembershipChange (0.36s)
+PASS
+ok  	shalekv/internal/raft	1.506s
