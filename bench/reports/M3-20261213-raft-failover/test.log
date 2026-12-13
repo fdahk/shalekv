@@ -1,0 +1,4 @@
+initial leader: node 2 (RESP 7602)
+killed leader node 2
+new leader: node 1 (RESP 7601)
+PASS: kill -9 leader, re-election, write, restart and catch-up
