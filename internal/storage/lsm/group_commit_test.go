@@ -130,6 +130,58 @@ func TestGroupCommitWindow(t *testing.T) {
 	verify(db)
 }
 
+// TestGroupCommitStats 观察 sync 请求与实际 fsync 次数的比例。
+// 不做“窗口一定更优”的强断言：这只取决于调度，测试应稳定；
+// 具体性能结论由 benchmark/报告给出。
+func TestGroupCommitStats(t *testing.T) {
+	for _, window := range []time.Duration{0, 500 * time.Microsecond} {
+		t.Run(fmt.Sprintf("window=%v", window), func(t *testing.T) {
+			opts := testOptions(t)
+			opts.SyncMode = SyncAlways
+			opts.GroupCommitWindow = window
+			opts.MemTableSize = 1 << 20
+			db := mustOpen(t, opts)
+			defer db.Close()
+
+			const workers = 8
+			const perWorker = 50
+			var wg sync.WaitGroup
+			errs := make(chan error, workers)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					for i := 0; i < perWorker; i++ {
+						key := []byte(fmt.Sprintf("sync-stats:%02d:%03d", id, i))
+						if err := db.Put(key, []byte("v")); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Fatal(err)
+			}
+
+			s := db.Stats()
+			t.Logf("sync_requests=%d fsync_batches=%d avg_batch=%.2f",
+				s.SyncRequests, s.FsyncBatches, s.AvgSyncBatch)
+			if s.SyncRequests == 0 || s.FsyncBatches == 0 {
+				t.Fatalf("sync stats empty: requests=%d batches=%d", s.SyncRequests, s.FsyncBatches)
+			}
+			if s.SyncRequests < s.FsyncBatches {
+				t.Fatalf("requests=%d < batches=%d", s.SyncRequests, s.FsyncBatches)
+			}
+			if s.AvgSyncBatch < 1 {
+				t.Fatalf("avg_batch=%.2f, want >=1", s.AvgSyncBatch)
+			}
+		})
+	}
+}
+
 // TestWALGroupSyncWaiter 验证等待者语义：
 //   - 多个等待者只由一个 leader fsync，但每个等待者都返回成功；
 //   - 已经被 synced 覆盖的 offset，即使 WAL 已关闭也返回成功；

@@ -6,8 +6,28 @@ import (
 	"hash/crc32"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// walSyncStats 跨 WAL 轮转累计 group commit 的 sync 请求与实际 fsync 次数。
+// 设计点：计数放在 DB 级别、由所有 WAL 共享；单看某个 WAL 会在轮转时丢数据。
+type walSyncStats struct {
+	requests atomic.Uint64 // syncTo 调用次数（含已满足、轮转/Close 的内部 sync）
+	batches  atomic.Uint64 // 实际执行 f.Sync 的次数
+}
+
+func (s *walSyncStats) request() {
+	if s != nil {
+		s.requests.Add(1)
+	}
+}
+
+func (s *walSyncStats) batch() {
+	if s != nil {
+		s.batches.Add(1)
+	}
+}
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
@@ -35,6 +55,9 @@ type wal struct {
 	// syncWindow 是 leader 在 fsync 前的等待窗口：窗口内新追加的记录会被
 	// 合并进本轮 fsync。0 表示立即 fsync。
 	syncWindow time.Duration
+
+	// stats 由 DB 持有并跨 WAL 轮转共享；nil 表示不统计（测试可省略）。
+	stats *walSyncStats
 }
 
 func createWAL(dir string, number uint64) (*wal, error) {
@@ -100,6 +123,7 @@ func (w *wal) currentSize() uint64 {
 // writeMu，其他写才能继续追加并合并进同一轮 fsync；如果一直持有 writeMu，
 // group commit 会退化回逐条 fsync。
 func (w *wal) syncTo(offset uint64) error {
+	w.stats.request()
 	w.syncMu.Lock()
 	defer w.syncMu.Unlock()
 	for {
@@ -127,6 +151,7 @@ func (w *wal) syncTo(offset uint64) error {
 			time.Sleep(w.syncWindow)
 		}
 		target := w.currentSize()
+		w.stats.batch()
 		err := w.f.Sync()
 		w.syncMu.Lock()
 

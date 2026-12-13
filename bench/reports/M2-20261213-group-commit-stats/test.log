@@ -1,0 +1,10 @@
+=== RUN   TestGroupCommitStats
+=== RUN   TestGroupCommitStats/window=0s
+    group_commit_test.go:170: sync_requests=400 fsync_batches=91 avg_batch=4.40
+=== RUN   TestGroupCommitStats/window=500µs
+    group_commit_test.go:170: sync_requests=400 fsync_batches=50 avg_batch=8.00
+--- PASS: TestGroupCommitStats (0.71s)
+    --- PASS: TestGroupCommitStats/window=0s (0.43s)
+    --- PASS: TestGroupCommitStats/window=500µs (0.28s)
+PASS
+ok  	shalekv/internal/storage/lsm	1.849s

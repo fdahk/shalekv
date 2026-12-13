@@ -106,6 +106,7 @@ type DB struct {
 	maintenanceMu sync.Mutex
 	manifest      *manifestData
 	wal           *wal
+	syncStats     *walSyncStats
 
 	tables map[uint64]*table
 	cache  *blockCache
@@ -174,6 +175,7 @@ func Open(opts Options) (*DB, error) {
 		compactCh: make(chan struct{}, 1),
 		closeCh:   make(chan struct{}),
 		snapshots: make(map[uint64]int),
+		syncStats: &walSyncStats{},
 	}
 	db.flushCond = sync.NewCond(&db.writeMu)
 
@@ -250,6 +252,7 @@ func Open(opts Options) (*DB, error) {
 		return nil, err
 	}
 	w.syncWindow = opts.GroupCommitWindow
+	w.stats = db.syncStats
 	db.wal = w
 	db.walNumber.Store(walNum)
 	m.LogNumber = walNum
@@ -629,6 +632,7 @@ func (db *DB) rotateLocked() error {
 		return err
 	}
 	newW.syncWindow = db.opts.GroupCommitWindow
+	newW.stats = db.syncStats
 	if err := syncDir(db.dir); err != nil {
 		newW.close()
 		_ = os.Remove(walPath(db.dir, walNum))
@@ -1462,6 +1466,14 @@ type Stats struct {
 	MaxPauseNanos   uint64
 	StallCount      uint64
 	StallNanos      uint64
+
+	// group commit 统计：SyncRequests 是 syncTo 调用次数（含已满足的快速返回、
+	// 轮转/Close 的内部 sync）；FsyncBatches 是实际 fsync 次数。
+	// AvgSyncBatch = SyncRequests / FsyncBatches，用来观察 batching 效果；
+	// 快速返回的内部 sync 会让该值偏高，跨版本比较时需保持口径一致。
+	SyncRequests uint64
+	FsyncBatches uint64
+	AvgSyncBatch float64
 }
 
 // Stats 返回当前统计快照。计数用原子变量读取，不需要持有 writeMu；
@@ -1513,6 +1525,14 @@ func (db *DB) Stats() Stats {
 	s.MaxPauseNanos = db.maxPauseNanos.Load()
 	s.StallCount = db.stallCount.Load()
 	s.StallNanos = db.stallNanos.Load()
+
+	if db.syncStats != nil {
+		s.SyncRequests = db.syncStats.requests.Load()
+		s.FsyncBatches = db.syncStats.batches.Load()
+		if s.FsyncBatches > 0 {
+			s.AvgSyncBatch = float64(s.SyncRequests) / float64(s.FsyncBatches)
+		}
+	}
 	return s
 }
 
