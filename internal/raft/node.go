@@ -15,6 +15,8 @@ type Config struct {
 	// ElectionTick/HeartbeatTick 以逻辑 tick 计数，具体时长由驱动方决定。
 	ElectionTick  int
 	HeartbeatTick int
+	// SnapshotThreshold >0 时，每 applied 增长 N 条自动创建快照并压缩日志。
+	SnapshotThreshold uint64
 }
 
 // MessageType 是 Raft RPC 的类型。

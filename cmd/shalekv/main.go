@@ -24,6 +24,7 @@ func main() {
 	raftPeers := flag.String("raft-peers", "", "comma-separated peers, e.g. 1=127.0.0.1:7001,2=127.0.0.1:7002")
 	raftDir := flag.String("raft-dir", "", "Raft state dir (default: <dir>/raft)")
 	raftTick := flag.Duration("raft-tick", 50*time.Millisecond, "Raft tick interval")
+	raftSnapThreshold := flag.Uint64("raft-snapshot-threshold", 0, "auto snapshot every N applied entries; 0 disables")
 	flag.Parse()
 
 	opts := storage.Options{
@@ -53,12 +54,13 @@ func main() {
 		}
 		if *raftID > 0 {
 			if err := serveRaft(db, *addr, raftServeOptions{
-				ID:      *raftID,
-				Listen:  *raftListen,
-				Peers:   *raftPeers,
-				Dir:     *raftDir,
-				DataDir: *dir,
-				Tick:    *raftTick,
+				ID:                *raftID,
+				Listen:            *raftListen,
+				Peers:             *raftPeers,
+				Dir:               *raftDir,
+				DataDir:           *dir,
+				Tick:              *raftTick,
+				SnapshotThreshold: *raftSnapThreshold,
 			}); err != nil {
 				fmt.Fprintln(os.Stderr, "serve raft:", err)
 				os.Exit(1)

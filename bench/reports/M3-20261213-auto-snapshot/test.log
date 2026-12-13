@@ -1,0 +1,4 @@
+=== RUN   TestRaftKVAutomaticSnapshot
+--- PASS: TestRaftKVAutomaticSnapshot (0.19s)
+PASS
+ok  	shalekv/internal/raftkv	1.354s

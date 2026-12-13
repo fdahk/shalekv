@@ -168,7 +168,7 @@ go run ./bench/amplification -keys 100000 -value-size 16 -gets 1000 -memtable-mb
 ./shalekv -dir ./data/n1 -addr 127.0.0.1:7501 \
   -raft-id 1 -raft-listen 127.0.0.1:8501 \
   -raft-peers 1=127.0.0.1:8501,2=127.0.0.1:8502,3=127.0.0.1:8503 \
-  -raft-tick 20ms serve
+  -raft-tick 20ms -raft-snapshot-threshold 1000 serve
 
 # 自动启动 3 进程、选主、写入并校验三节点读取
 ./scripts/raft-cluster-test.sh

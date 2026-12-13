@@ -689,6 +689,14 @@ func (r *Raft) applyCommitted() {
 	// 广播 applied 变化：关闭旧 channel，等待者被唤醒后重新检查 applied。
 	close(r.applyCh)
 	r.applyCh = make(chan struct{})
+
+	if r.cfg.SnapshotThreshold > 0 && r.applied-r.snapIndex >= r.cfg.SnapshotThreshold {
+		if _, ok := r.sm.(Snapshotter); ok {
+			if err := r.snapshotLocked(); err != nil {
+				r.err = err
+			}
+		}
+	}
 }
 
 // Barrier 在 leader 上追加一条 noop 并等待它 apply，作为读屏障。
@@ -753,6 +761,11 @@ func (r *Raft) WaitApplied(index uint64, timeout time.Duration) error {
 func (r *Raft) Snapshot() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.snapshotLocked()
+}
+
+// snapshotLocked 要求调用方已持有 r.mu；自动快照也从 applyCommitted 走这里。
+func (r *Raft) snapshotLocked() error {
 	if r.stopped {
 		return ErrStopped
 	}

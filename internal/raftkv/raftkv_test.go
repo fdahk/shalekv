@@ -34,6 +34,10 @@ func (c *testCluster) setDrop(id uint64, drop bool) {
 }
 
 func newTestCluster(t *testing.T, n int) *testCluster {
+	return newTestClusterWithThreshold(t, n, 0)
+}
+
+func newTestClusterWithThreshold(t *testing.T, n int, threshold uint64) *testCluster {
 	t.Helper()
 	peers := make([]uint64, n)
 	for i := range peers {
@@ -56,10 +60,11 @@ func newTestCluster(t *testing.T, n int) *testCluster {
 			t.Fatal(err)
 		}
 		kv, err := New(engine, raft.Config{
-			ID:            uint64(i),
-			Peers:         peers,
-			ElectionTick:  20,
-			HeartbeatTick: 2,
+			ID:                uint64(i),
+			Peers:             peers,
+			ElectionTick:      20,
+			HeartbeatTick:     2,
+			SnapshotThreshold: threshold,
 		}, st, 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
@@ -461,5 +466,30 @@ func TestRaftKVInstallSnapshot(t *testing.T) {
 	}
 	if first, err := c.nodes[2].st.FirstIndex(); err != nil || first != snapIndex+1 {
 		t.Fatalf("node3 first log index=%d, %v, want %d", first, err, snapIndex+1)
+	}
+}
+
+func TestRaftKVAutomaticSnapshot(t *testing.T) {
+	c := newTestClusterWithThreshold(t, 1, 3)
+	c.tick(1, 40)
+	c.waitLeader(1)
+	kv := c.nodes[0].kv
+	for i := 0; i < 6; i++ {
+		key := []byte{byte('a' + i)}
+		value := []byte{byte('0' + i)}
+		if err := kv.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapIndex := kv.SnapshotIndex()
+	if snapIndex == 0 {
+		t.Fatal("automatic snapshot was not triggered")
+	}
+	first, err := c.nodes[0].st.FirstIndex()
+	if err != nil || first != snapIndex+1 {
+		t.Fatalf("FirstIndex = %d, %v, want %d", first, err, snapIndex+1)
+	}
+	if err := kv.Snapshot(); err != nil {
+		t.Fatalf("manual snapshot after auto: %v", err)
 	}
 }

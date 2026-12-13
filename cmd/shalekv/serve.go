@@ -20,12 +20,13 @@ import (
 
 // raftServeOptions 是多节点 Raft 模式的启动参数。
 type raftServeOptions struct {
-	ID      uint64
-	Listen  string
-	Peers   string
-	Dir     string
-	DataDir string
-	Tick    time.Duration
+	ID                uint64
+	Listen            string
+	Peers             string
+	Dir               string
+	DataDir           string
+	Tick              time.Duration
+	SnapshotThreshold uint64
 }
 
 // serve 是单机模式：RESP 命令直接落到本地引擎。
@@ -97,10 +98,11 @@ func serveRaft(db *storage.Engine, addr string, opts raftServeOptions) (err erro
 		return err
 	}
 	kv, err := raftkv.New(db, raft.Config{
-		ID:            opts.ID,
-		Peers:         ids,
-		ElectionTick:  20,
-		HeartbeatTick: 2,
+		ID:                opts.ID,
+		Peers:             ids,
+		ElectionTick:      20,
+		HeartbeatTick:     2,
+		SnapshotThreshold: opts.SnapshotThreshold,
 	}, st, 5*time.Second)
 	if err != nil {
 		_ = st.Close()
