@@ -29,3 +29,8 @@
 | M1a | [LSM vs bbolt vs Badger](reports/M1a-20261210-engine-compare.md) | 2026-12-10 | LSM 写 1.28× Badger、4.20× bbolt；bbolt 热读最快；msync/fsync 不可横比 |
 | M1b | [放大与停顿](reports/M1b-20261210-amplification.md) | 2026-12-10 | 写放大 4.53、读放大 5.02（纯 block 1.02）；单次维护停顿 21.25ms |
 | M2 | [group commit](reports/M2-20261213-group-commit.md) | 2026-12-13 | SyncAlways 16 并发写 310→2,228 ops/s（7.18×），P50 49→6.8ms |
+| M3 | [Raft 持久化](reports/M3-20261213-raft-storage.md) | 2026-12-13 | CRC 日志/HardState fsync；尾部撕裂截断、中间损坏报错 |
+| M3 | [Raft 核心](reports/M3-20261213-raft-core.md) | 2026-12-13 | 三节点选主/复制/failover/落后补齐/重启重放全通过 |
+| M3 | [Raft-backed KV](reports/M3-20261213-raftkv.md) | 2026-12-13 | Put 复制到三节点；follower 拒绝写；failover 后旧值不丢 |
+| M3 | [线性读屏障](reports/M3-20261213-linearizable-read.md) | 2026-12-13 | leader noop 屏障读；follower 返回 ErrNotLeader |
+| M3 | [TCP transport](reports/M3-20261213-tcp-transport.md) | 2026-12-13 | 三节点真实 TCP 选主并复制 Put；并发写帧无交错 |
