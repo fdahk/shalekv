@@ -340,13 +340,22 @@ func (t *table) get(lookup []byte, snapshot uint64, rs *readStats) ([]byte, []by
 	if bi == len(t.index) {
 		return nil, nil, false, nil
 	}
+	// 点查是“解码后立即使用”，entries 可以复用；迭代器路径不能这样做，
+	// 因为它会把 entries 保存到下一次换块。
+	bufp := blockEntriesPool.Get().(*[]kvEntry)
+	defer func() {
+		if cap(*bufp) <= maxPooledBlockEntries {
+			blockEntriesPool.Put(bufp)
+		}
+	}()
 	for ; bi < len(t.index); bi++ {
 		rs.blockRead()
 		data, err := t.readBlock(t.index[bi])
 		if err != nil {
 			return nil, nil, false, err
 		}
-		entries, err := decodeBlock(data)
+		entries, err := decodeBlockTo((*bufp)[:0], data)
+		*bufp = entries
 		if err != nil {
 			return nil, nil, false, err
 		}

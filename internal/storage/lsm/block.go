@@ -5,7 +5,23 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"sync"
 )
+
+// blockEntriesPool 复用点查路径的 block 解码结果切片。
+//
+// 边界：tableIterator 会把 entries 保存在迭代器里直到换块，不能复用；
+// 只有 table.get 这种“解码后立即用完”的点查路径可以池化。
+// entries 里的 key/value 仍然指向 block 数据，不拷贝。
+var blockEntriesPool = sync.Pool{
+	New: func() any {
+		entries := make([]kvEntry, 0, 64)
+		return &entries
+	},
+}
+
+// maxPooledBlockEntries 限制回池的 entries 容量，避免大 block 长期占用内存。
+const maxPooledBlockEntries = 2048
 
 type kvEntry struct {
 	key   []byte
@@ -24,7 +40,13 @@ func encodeBlock(entries []kvEntry) []byte {
 }
 
 func decodeBlock(data []byte) ([]kvEntry, error) {
-	var entries []kvEntry
+	return decodeBlockTo(nil, data)
+}
+
+// decodeBlockTo 把 data 解码到 dst 中，容量足够时复用 dst。
+// 返回的 entries 里的 key/value 是 data 的子切片，data 生命周期必须覆盖 entries。
+func decodeBlockTo(dst []kvEntry, data []byte) ([]kvEntry, error) {
+	entries := dst[:0]
 	pos := 0
 	for pos < len(data) {
 		keyLen, n := binary.Uvarint(data[pos:])

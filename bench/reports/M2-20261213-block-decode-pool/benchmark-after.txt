@@ -1,0 +1,9 @@
+goos: darwin
+goarch: arm64
+pkg: shalekv/internal/storage/lsm
+cpu: Apple M5 Pro
+BenchmarkGetPointAllocs-18    	 4350004	       271.7 ns/op	     112 B/op	       1 allocs/op
+BenchmarkGetPointAllocs-18    	 4257696	       266.0 ns/op	     112 B/op	       1 allocs/op
+BenchmarkGetPointAllocs-18    	 4467931	       270.7 ns/op	     112 B/op	       1 allocs/op
+PASS
+ok  	shalekv/internal/storage/lsm	5.405s
