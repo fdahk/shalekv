@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestGroupCommitSyncAlwaysConcurrent 验证多个并发写共享 fsync 时仍然满足：
@@ -65,6 +66,62 @@ func TestGroupCommitSyncAlwaysConcurrent(t *testing.T) {
 	verify(db)
 
 	// Close 会 flush + sync；重开后验证的是 WAL/SST 上的持久化结果。
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = mustOpen(t, opts)
+	defer db.Close()
+	verify(db)
+}
+
+// TestGroupCommitWindow 验证等待窗口只是“多等一会儿再 fsync”，不会改变
+// 持久化语义：窗口内到达的写会被合并，但每个 Put 返回时自己的 offset
+// 仍然必须被 synced 覆盖。
+func TestGroupCommitWindow(t *testing.T) {
+	opts := testOptions(t)
+	opts.SyncMode = SyncAlways
+	opts.GroupCommitWindow = 2 * time.Millisecond
+	opts.MemTableSize = 8 << 10
+	db := mustOpen(t, opts)
+
+	const workers = 4
+	const perWorker = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				key := []byte(fmt.Sprintf("window:%02d:%02d", id, i))
+				value := []byte(fmt.Sprintf("v:%02d:%02d", id, i))
+				if err := db.Put(key, value); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	verify := func(db *DB) {
+		t.Helper()
+		for w := 0; w < workers; w++ {
+			for i := 0; i < perWorker; i++ {
+				key := []byte(fmt.Sprintf("window:%02d:%02d", w, i))
+				want := []byte(fmt.Sprintf("v:%02d:%02d", w, i))
+				got, err := db.Get(key)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("Get %s = %q, %v", key, got, err)
+				}
+			}
+		}
+	}
+	verify(db)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}

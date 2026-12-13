@@ -249,6 +249,7 @@ func Open(opts Options) (*DB, error) {
 		cleanup()
 		return nil, err
 	}
+	w.syncWindow = opts.GroupCommitWindow
 	db.wal = w
 	db.walNumber.Store(walNum)
 	m.LogNumber = walNum
@@ -618,6 +619,7 @@ func (db *DB) rotateLocked() error {
 	if err != nil {
 		return err
 	}
+	newW.syncWindow = db.opts.GroupCommitWindow
 	if err := syncDir(db.dir); err != nil {
 		newW.close()
 		_ = os.Remove(walPath(db.dir, walNum))
@@ -1041,6 +1043,79 @@ func (db *DB) CAS(key, expected, value []byte) (bool, error) {
 	}
 	// CAS 的原子性由 writeMu 内的“比较 + 追加”保证；fsync 只是持久化。
 	// 把 fsync 放到锁外，才能让并发 CAS 共享 group commit。
+	if err := db.waitWrite(ticket); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CASBatch 在 key 的当前值等于 expected 时，原子地写入 value 并应用 extra 中的操作。
+//
+// 设计点：有些场景需要把“条件写一个 key”和“同步更新其他 key”作为一个原子单元。
+// 普通 CAS 只能改一个 key，拆成两次写会出现中间态。这里把条件判断、key 的新值
+// 以及 extra 的操作合并进同一个 Batch，最终只产生一条 WAL 记录：
+//   - 崩溃恢复时整条 batch 要么重放，要么被截断；
+//   - 所有 op 的序列号连续，快照读不会看到一半。
+//
+// 约束：
+//   - expected 为 nil 表示 key 必须不存在；value 为 nil 表示删除 key；
+//   - extra 不应再写 key，否则同一 batch 会出现两个版本（后者序号更大），
+//     语义虽然确定但很容易误用。
+//
+// 与 CAS 一样，fsync 在释放 writeMu 后由 group commit 合并。
+func (db *DB) CASBatch(key, expected, value []byte, extra *Batch) (bool, error) {
+	if err := db.checkClosed(); err != nil {
+		return false, err
+	}
+	if len(key) == 0 {
+		return false, fmt.Errorf("lsm: empty key")
+	}
+	if extra != nil {
+		for _, op := range extra.ops {
+			if len(op.key) == 0 {
+				return false, fmt.Errorf("lsm: empty key")
+			}
+		}
+	}
+
+	db.writeMu.Lock()
+	if err := db.checkBgErr(); err != nil {
+		db.writeMu.Unlock()
+		return false, err
+	}
+	st := db.acquireState()
+	if st == nil {
+		db.writeMu.Unlock()
+		return false, ErrClosed
+	}
+	current, err := db.getFromState(st, key, db.lastSeq.Load())
+	db.releaseState(st)
+	if err != nil && err != ErrNotFound {
+		db.writeMu.Unlock()
+		return false, err
+	}
+	matches := (err == ErrNotFound && expected == nil) ||
+		(err == nil && expected != nil && bytes.Equal(current, expected))
+	if !matches {
+		db.writeMu.Unlock()
+		return false, nil
+	}
+
+	// 把条件写和额外操作拼成同一个 Batch；writeLocked 只会生成一条 WAL 记录。
+	b := &Batch{}
+	if value == nil {
+		b.Delete(key)
+	} else {
+		b.Put(key, value)
+	}
+	if extra != nil {
+		b.ops = append(b.ops, extra.ops...)
+	}
+	ticket, err := db.writeLocked(b)
+	db.writeMu.Unlock()
+	if err != nil {
+		return false, err
+	}
 	if err := db.waitWrite(ticket); err != nil {
 		return false, err
 	}

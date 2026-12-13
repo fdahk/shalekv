@@ -1,0 +1,12 @@
+{
+  "ops": 7936,
+  "reads": 0,
+  "writes": 7936,
+  "misses": 0,
+  "errors": 0,
+  "elapsed_ms": 3000.644,
+  "throughput_ops_per_sec": 2644.7651496203566,
+  "p50_us": 6005,
+  "p99_us": 7206,
+  "p999_us": 8271
+}

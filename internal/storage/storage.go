@@ -20,6 +20,9 @@ type SyncMode = lsm.SyncMode
 // Stats 是某一时刻的引擎统计快照。
 type Stats = lsm.Stats
 
+// Batch 是一组原子写入；与 CASBatch 配合可实现“条件写 + 多 key 更新”。
+type Batch = lsm.Batch
+
 // Iterator 遍历有序 key 区间；调用方必须 Close。
 type Iterator = lsm.Iterator
 

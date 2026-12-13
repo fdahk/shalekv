@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"os"
 	"sync"
+	"time"
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -30,6 +31,10 @@ type wal struct {
 	synced   uint64 // 已确认 fsync 到的逻辑偏移
 	syncing  bool   // 当前是否已有 leader 在执行 fsync
 	syncErr  error  // fsync 失败后永久记住，避免后续写入“看起来成功”
+
+	// syncWindow 是 leader 在 fsync 前的等待窗口：窗口内新追加的记录会被
+	// 合并进本轮 fsync。0 表示立即 fsync。
+	syncWindow time.Duration
 }
 
 func createWAL(dir string, number uint64) (*wal, error) {
@@ -113,10 +118,15 @@ func (w *wal) syncTo(offset uint64) error {
 		}
 
 		w.syncing = true
-		target := w.currentSize()
-		// 释放 syncMu 执行 fsync：期间允许其他 syncTo 进来等待，
+		// 释放 syncMu 执行等待/fsync：期间允许其他 syncTo 进来等待，
 		// 也允许 close 在 syncCond 上排队（close 不会在 fsync 中途关文件）。
 		w.syncMu.Unlock()
+		if w.syncWindow > 0 {
+			// 窗口用来把“同时到达但还没 append 完”的写也收进本轮 batch；
+			// 代价是 leader 自己要多等一个窗口，单写延迟会上升。
+			time.Sleep(w.syncWindow)
+		}
+		target := w.currentSize()
 		err := w.f.Sync()
 		w.syncMu.Lock()
 

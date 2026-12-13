@@ -17,15 +17,17 @@ func main() {
 	memMB := flag.Int("memtable", 4, "memtable size in MiB")
 	cacheMB := flag.Int("cache", 8, "block cache size in MiB")
 	syncMode := flag.String("sync", "interval", "WAL sync mode: always|interval|never")
+	syncWindow := flag.Duration("sync-window", 0, "group-commit wait window before fsync (e.g. 500us)")
 	addr := flag.String("addr", "127.0.0.1:6379", "RESP listen address for the serve command")
 	flag.Parse()
 
 	opts := storage.Options{
-		Dir:            *dir,
-		MemTableSize:   *memMB << 20,
-		BlockCacheSize: int64(*cacheMB) << 20,
-		SyncMode:       parseSyncMode(*syncMode),
-		SyncInterval:   time.Second,
+		Dir:               *dir,
+		MemTableSize:      *memMB << 20,
+		BlockCacheSize:    int64(*cacheMB) << 20,
+		SyncMode:          parseSyncMode(*syncMode),
+		SyncInterval:      time.Second,
+		GroupCommitWindow: *syncWindow,
 	}
 	db, err := storage.Open(opts)
 	if err != nil {

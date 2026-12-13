@@ -40,6 +40,11 @@ type Options struct {
 
 	SyncMode     SyncMode
 	SyncInterval time.Duration
+
+	// GroupCommitWindow 是 group commit leader 在 fsync 前的等待窗口。
+	// 窗口内到达的写会合并进同一轮 fsync，提高并发吞吐，但会增加单次写延迟；
+	// 0 表示不等待。默认 0，避免单写场景被无谓拖慢。
+	GroupCommitWindow time.Duration
 }
 
 func (o Options) withDefaults() Options {
