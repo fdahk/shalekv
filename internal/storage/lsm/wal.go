@@ -13,11 +13,23 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 const maxWALRecordSize = 64 << 20
 
 type wal struct {
+	// mu 保护文件句柄、已写入字节数与 closed。append 与 close 互斥，
+	// 但 fsync 不持有这把锁，否则 group commit 没有意义。
 	mu     sync.Mutex
 	f      *os.File
 	path   string
 	number uint64
 	closed bool
+	size   uint64 // 已成功写入的字节数，包含每条记录 8B 的 header
+
+	// group commit 协调状态。syncMu 只保护下面的同步状态，不保护文件写。
+	// 设计点：append 只拿 mu，sync leader 只拿 syncMu，所以 fsync 期间
+	// 其他写仍可继续追加；它们会被合并进下一轮 fsync。
+	syncMu   sync.Mutex
+	syncCond *sync.Cond
+	synced   uint64 // 已确认 fsync 到的逻辑偏移
+	syncing  bool   // 当前是否已有 leader 在执行 fsync
+	syncErr  error  // fsync 失败后永久记住，避免后续写入“看起来成功”
 }
 
 func createWAL(dir string, number uint64) (*wal, error) {
@@ -26,44 +38,128 @@ func createWAL(dir string, number uint64) (*wal, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &wal{f: f, path: path, number: number}, nil
+	w := &wal{f: f, path: path, number: number}
+	w.syncCond = sync.NewCond(&w.syncMu)
+	return w, nil
 }
 
-func (w *wal) append(payload []byte) error {
+// append 追加一条记录，返回写入后的逻辑偏移。
+//
+// 偏移用于 group commit：调用方在释放 writeMu 后调用 syncTo(offset)，
+// 只要 synced >= offset 就说明自己的记录已经落盘。
+//
+// 坑点：如果 header 写成功、payload 写失败，文件里会留下半条记录。
+// 这里不推进 size 并返回错误；调用方必须把 DB 标记为不可继续写，
+// 否则后续 append 会接在半条记录后面，崩溃恢复时被截断。
+func (w *wal) append(payload []byte) (uint64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
-		return ErrClosed
+		return 0, ErrClosed
 	}
 	if len(payload) > maxWALRecordSize {
-		return fmt.Errorf("lsm: WAL record too large: %d", len(payload))
+		return 0, fmt.Errorf("lsm: WAL record too large: %d", len(payload))
 	}
 	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[:4], crc32.Checksum(payload, castagnoli))
 	binary.BigEndian.PutUint32(hdr[4:], uint32(len(payload)))
 	if err := writeFull(w.f, hdr[:]); err != nil {
-		return err
+		return 0, err
 	}
-	return writeFull(w.f, payload)
+	if err := writeFull(w.f, payload); err != nil {
+		return 0, err
+	}
+	w.size += uint64(8 + len(payload))
+	return w.size, nil
 }
 
+// currentSize 返回当前逻辑大小。sync 前先快照 size：fsync 期间新追加的
+// 记录不保证被本轮覆盖，它们的写线程会等下一轮 group commit。
+func (w *wal) currentSize() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.size
+}
+
+// syncTo 确保逻辑偏移 offset 之前的数据已经 fsync。
+//
+// group commit 核心：
+//   - 同一时刻只允许一个 leader 调 fsync；
+//   - 其他等待者在 syncCond 上睡眠，醒来后重新检查自己的 offset；
+//   - leader 快照当前 size 作为 target，fsync 成功后把 synced 推进到 target
+//     并广播；
+//   - 如果等待者的 offset 大于本轮 target（说明它在 fsync 期间追加），
+//     就继续循环，等下一轮或自己成为 leader。
+//
+// 关键：这里故意不持有 writeMu。写线程在 append 之后、fsync 之前释放
+// writeMu，其他写才能继续追加并合并进同一轮 fsync；如果一直持有 writeMu，
+// group commit 会退化回逐条 fsync。
+func (w *wal) syncTo(offset uint64) error {
+	w.syncMu.Lock()
+	defer w.syncMu.Unlock()
+	for {
+		if w.syncErr != nil {
+			return w.syncErr
+		}
+		if w.synced >= offset {
+			return nil
+		}
+		if w.closed {
+			return ErrClosed
+		}
+		if w.syncing {
+			w.syncCond.Wait()
+			continue
+		}
+
+		w.syncing = true
+		target := w.currentSize()
+		// 释放 syncMu 执行 fsync：期间允许其他 syncTo 进来等待，
+		// 也允许 close 在 syncCond 上排队（close 不会在 fsync 中途关文件）。
+		w.syncMu.Unlock()
+		err := w.f.Sync()
+		w.syncMu.Lock()
+
+		w.syncing = false
+		if err != nil {
+			w.syncErr = err
+		} else if target > w.synced {
+			w.synced = target
+		}
+		w.syncCond.Broadcast()
+		// 不直接 return：自己的 offset 可能大于本轮 target，需要再来一轮。
+	}
+}
+
+// sync 把当前已追加的数据全部同步。轮转、Close、手动 Sync 和后台
+// SyncInterval 都走这里，因此它们与并发写共享同一套 group commit 逻辑。
 func (w *wal) sync() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return ErrClosed
-	}
-	return w.f.Sync()
+	return w.syncTo(w.currentSize())
 }
 
+// close 关闭 WAL。
+//
+// 关闭顺序很重要：先等正在进行的 fsync 结束，再标记 closed 并关文件。
+// 如果反过来，fsync 可能对已经关闭的 fd 调用，轻则报错，重则写到复用
+// 后的 fd 上。等待者会在 closed 之后被广播唤醒：如果 synced 已覆盖它们
+// 的 offset 就正常返回，否则得到 ErrClosed。
 func (w *wal) close() error {
+	w.syncMu.Lock()
+	for w.syncing {
+		w.syncCond.Wait()
+	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.closed {
+		w.mu.Unlock()
+		w.syncMu.Unlock()
 		return nil
 	}
 	w.closed = true
-	return w.f.Close()
+	w.mu.Unlock()
+	w.syncCond.Broadcast()
+	err := w.f.Close()
+	w.syncMu.Unlock()
+	return err
 }
 
 // replayWAL 从 path 读取完整记录，并对每个 payload 调用 fn。

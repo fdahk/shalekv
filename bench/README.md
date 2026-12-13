@@ -1,6 +1,6 @@
 # bench — 压测、对比与原始数据
 
-本目录是量化验证体系的落点。纪律见 [`docs/规划/06-量化验证与实验设计.md`](../docs/规划/06-量化验证与实验设计.md):
+本目录是量化验证体系的落点。纪律见 [`docs/项目方案/06-量化验证与实验设计.md`](../docs/项目方案/06-量化验证与实验设计.md):
 
 - 「能跑」不算完成,每份结论必须有原始数据;
 - 每轮实验只改一个变量,报告头部记录 CPU/内存/SSD/OS/Go 版本;
@@ -28,3 +28,4 @@
 | M1a | [RESP 基线](reports/M1a-20261210-resp-baseline.md) | 2026-12-10 | 写 74.6k ops/s、P99 683µs；kill -9 零丢失 |
 | M1a | [LSM vs bbolt vs Badger](reports/M1a-20261210-engine-compare.md) | 2026-12-10 | LSM 写 1.28× Badger、4.20× bbolt；bbolt 热读最快；msync/fsync 不可横比 |
 | M1b | [放大与停顿](reports/M1b-20261210-amplification.md) | 2026-12-10 | 写放大 4.53、读放大 5.02（纯 block 1.02）；单次维护停顿 21.25ms |
+| M2 | [group commit](reports/M2-20261213-group-commit.md) | 2026-12-13 | SyncAlways 16 并发写 310→2,228 ops/s（7.18×），P50 49→6.8ms |

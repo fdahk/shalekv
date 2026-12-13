@@ -386,7 +386,7 @@ func TestWALTornTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := encodeBatch(1, []batchOp{{kind: kindPut, key: []byte("a"), value: []byte("1")}})
-	if err := w.append(payload); err != nil {
+	if _, err := w.append(payload); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.sync(); err != nil {
@@ -759,10 +759,10 @@ func TestCorruptWALMidRecord(t *testing.T) {
 	}
 	p1 := encodeBatch(1, []batchOp{{kind: kindPut, key: []byte("a"), value: []byte("1")}})
 	p2 := encodeBatch(2, []batchOp{{kind: kindPut, key: []byte("b"), value: []byte("2")}})
-	if err := w.append(p1); err != nil {
+	if _, err := w.append(p1); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.append(p2); err != nil {
+	if _, err := w.append(p2); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.close(); err != nil {

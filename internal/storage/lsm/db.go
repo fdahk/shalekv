@@ -433,25 +433,34 @@ func (db *DB) DeleteIfExists(key []byte) (bool, error) {
 		return false, fmt.Errorf("lsm: empty key")
 	}
 	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
 	if err := db.checkBgErr(); err != nil {
+		db.writeMu.Unlock()
 		return false, err
 	}
 	st := db.acquireState()
 	if st == nil {
+		db.writeMu.Unlock()
 		return false, ErrClosed
 	}
 	_, err := db.getRecordFromState(st, key, db.lastSeq.Load(), nil)
 	db.releaseState(st)
 	if err == ErrNotFound {
+		db.writeMu.Unlock()
 		return false, nil
 	}
 	if err != nil {
+		db.writeMu.Unlock()
 		return false, err
 	}
 	b := &Batch{}
 	b.Delete(key)
-	if err := db.writeLocked(b); err != nil {
+	ticket, err := db.writeLocked(b)
+	db.writeMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	// 必须在释放 writeMu 之后再等 fsync，否则其他写无法并入同一轮 group commit。
+	if err := db.waitWrite(ticket); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -469,27 +478,67 @@ func (db *DB) Write(b *Batch) error {
 		return err
 	}
 	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
-	return db.writeLocked(b)
+	ticket, err := db.writeLocked(b)
+	db.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return db.waitWrite(ticket)
+}
+
+// writeTicket 记录一次已经追加到 WAL 的写。
+//
+// 为什么不等到 fsync 时再取 db.wal？因为等待期间可能发生 WAL 轮转，
+// db.wal 已指向新文件；ticket 必须指向真正写入的旧 WAL。旧 WAL 的 fsync
+// 由 rotateLocked 或仍在该文件上的 group leader 负责，ticket 只认偏移。
+type writeTicket struct {
+	w      *wal
+	offset uint64
+}
+
+// waitWrite 等待 ticket 对应的 WAL 数据落盘。
+//
+// 前提：调用方已经释放 writeMu。如果还持有 writeMu，其他写无法追加，
+// group commit 会退化回逐条 fsync，甚至与 rotateLocked 形成等待环。
+func (db *DB) waitWrite(t writeTicket) error {
+	if db.opts.SyncMode != SyncAlways || t.w == nil {
+		return nil
+	}
+	if err := t.w.syncTo(t.offset); err != nil {
+		// fsync 失败属于持久性错误：记录 bgErr，让后续写快速失败，
+		// 避免继续往一个可能不可靠的 WAL 追加。
+		db.setBgErr(err)
+		return err
+	}
+	return nil
 }
 
 // writeLocked 在持有 writeMu 的前提下完成一次原子批写。
 //
-// 顺序不可交换：先追加 WAL，再写 memtable，最后按需 fsync。若先写 memtable
-// 后写 WAL，崩溃恢复会丢掉已经对读可见、但从未落盘的数据。
-func (db *DB) writeLocked(b *Batch) error {
+// 顺序不可交换：先追加 WAL，再写 memtable。若先写 memtable 后写 WAL，
+// 崩溃恢复会丢掉已经对读可见、但从未落盘的数据。
+//
+// 注意：这里不再 fsync。M2 的 group commit 把“追加”和“批量 fsync”拆开：
+// 本函数只负责把记录交给 WAL 并返回 ticket，调用方释放 writeMu 后再调用
+// waitWrite。这样多个并发写可以共享一次 fsync。
+func (db *DB) writeLocked(b *Batch) (writeTicket, error) {
 	if err := db.checkBgErr(); err != nil {
-		return err
+		return writeTicket{}, err
 	}
 	for _, op := range b.ops {
 		if len(op.key) == 0 {
-			return fmt.Errorf("lsm: empty key")
+			return writeTicket{}, fmt.Errorf("lsm: empty key")
 		}
 	}
 	base := db.lastSeq.Load() + 1
 	payload := encodeBatch(base, b.ops)
-	if err := db.wal.append(payload); err != nil {
-		return err
+	w := db.wal
+	offset, err := w.append(payload)
+	if err != nil {
+		// WAL 可能只写了半条记录；继续追加会让后续记录接在坏记录后面，
+		// 恢复时被截断。这里直接把 DB 标记为后台错误，停止后续写。
+		db.setBgErr(err)
+		return writeTicket{}, err
 	}
 
 	// 写放大口径：logicalWriteBytes 只算用户 key+value；delete 没有 value，
@@ -513,20 +562,15 @@ func (db *DB) writeLocked(b *Batch) error {
 	}
 	db.lastSeq.Store(base + uint64(len(b.ops)) - 1)
 
-	if db.opts.SyncMode == SyncAlways {
-		// 优化点（M2 group commit）：当前在 writeMu 内逐个 fsync，吞吐被单次
-		// fsync 延迟锁死。后续要把“追加 WAL”和“批量 fsync”拆开，并保证
-		// WAL 轮转/关闭时旧文件不会被漏 sync；这是 bench 对比里最明显的瓶颈。
-		if err := db.wal.sync(); err != nil {
-			return err
-		}
-	}
 	if mem.size() >= int64(db.opts.MemTableSize) {
 		if err := db.rotateLocked(); err != nil {
-			return err
+			// 轮转失败后旧 WAL 可能已经处于不可继续写的状态；停止后续写，
+			// 避免把错误掩盖成“偶发失败”。
+			db.setBgErr(err)
+			return writeTicket{}, err
 		}
 	}
-	return nil
+	return writeTicket{w: w, offset: offset}, nil
 }
 
 // rotateLocked 把写满的 memtable 切成 immutable，并创建新 WAL。
@@ -579,6 +623,9 @@ func (db *DB) rotateLocked() error {
 		_ = os.Remove(walPath(db.dir, walNum))
 		return err
 	}
+	// 轮转前必须把旧 WAL 的所有 pending 记录落盘：这里复用 group commit，
+	// 如果有写线程正在做 leader 就等它完成，否则自己 sync 到当前 size。
+	// 只有 sync 成功后才能 close；否则 ticket 可能永远等不到自己的 offset。
 	if err := oldWAL.sync(); err != nil {
 		newW.close()
 		_ = os.Remove(walPath(db.dir, walNum))
@@ -749,20 +796,23 @@ func (db *DB) Expire(key []byte, ttl time.Duration) (bool, error) {
 		return false, fmt.Errorf("lsm: empty key")
 	}
 	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
 	if err := db.checkBgErr(); err != nil {
+		db.writeMu.Unlock()
 		return false, err
 	}
 	st := db.acquireState()
 	if st == nil {
+		db.writeMu.Unlock()
 		return false, ErrClosed
 	}
 	rec, err := db.getRecordFromState(st, key, db.lastSeq.Load(), nil)
 	db.releaseState(st)
 	if err == ErrNotFound {
+		db.writeMu.Unlock()
 		return false, nil
 	}
 	if err != nil {
+		db.writeMu.Unlock()
 		return false, err
 	}
 
@@ -772,7 +822,14 @@ func (db *DB) Expire(key []byte, ttl time.Duration) (bool, error) {
 	} else {
 		b.PutWithTTL(key, rec.value, ttl)
 	}
-	if err := db.writeLocked(b); err != nil {
+	ticket, err := db.writeLocked(b)
+	db.writeMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	// 与 DeleteIfExists 相同：读改写必须在锁内，但 fsync 必须放到锁外，
+	// 否则并发 EXPIRE/CAS 无法合并 fsync。
+	if err := db.waitWrite(ticket); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -949,23 +1006,26 @@ func (db *DB) CAS(key, expected, value []byte) (bool, error) {
 		return false, fmt.Errorf("lsm: empty key")
 	}
 	db.writeMu.Lock()
-	defer db.writeMu.Unlock()
 	if err := db.checkBgErr(); err != nil {
+		db.writeMu.Unlock()
 		return false, err
 	}
 
 	st := db.acquireState()
 	if st == nil {
+		db.writeMu.Unlock()
 		return false, ErrClosed
 	}
 	current, err := db.getFromState(st, key, db.lastSeq.Load())
 	db.releaseState(st)
 	if err != nil && err != ErrNotFound {
+		db.writeMu.Unlock()
 		return false, err
 	}
 	matches := (err == ErrNotFound && expected == nil) ||
 		(err == nil && expected != nil && bytes.Equal(current, expected))
 	if !matches {
+		db.writeMu.Unlock()
 		return false, nil
 	}
 	b := &Batch{}
@@ -974,7 +1034,14 @@ func (db *DB) CAS(key, expected, value []byte) (bool, error) {
 	} else {
 		b.Put(key, value)
 	}
-	if err := db.writeLocked(b); err != nil {
+	ticket, err := db.writeLocked(b)
+	db.writeMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	// CAS 的原子性由 writeMu 内的“比较 + 追加”保证；fsync 只是持久化。
+	// 把 fsync 放到锁外，才能让并发 CAS 共享 group commit。
+	if err := db.waitWrite(ticket); err != nil {
 		return false, err
 	}
 	return true, nil

@@ -44,7 +44,7 @@ flowchart TD
 
 ## 目录结构
 
-代码按 [`docs/规划/01-项目定位与总体架构.md`](docs/规划/01-项目定位与总体架构.md) 的分层组织;尚未到对应里程碑的模块以**可编译的占位包**存在,只声明边界与 `ErrNotImplemented`,不提供「看起来能用」的实现。
+代码按 [`docs/项目方案/01-项目定位与总体架构.md`](docs/项目方案/01-项目定位与总体架构.md) 的分层组织;尚未到对应里程碑的模块以**可编译的占位包**存在,只声明边界与 `ErrNotImplemented`,不提供「看起来能用」的实现。
 
 ```text
 cmd/shalekv/          主程序:引擎 CLI/REPL + RESP serve 子命令
@@ -94,7 +94,7 @@ docs/                 规划、技术文档与方向分析
 - **GC 实验**:GOGC/sync.Pool/arena 对 P99 毛刺的影响;
 - 每份报告含:环境记录 + 单一变量声明 + 原始数据 + 诚实结论(允许"我方落后",必须定位原因)。
 
-> 当前状态:单机 LSM 引擎与 RESP 服务已落地(WAL / MemTable / SSTable / 分层 compaction / Bloom / 块缓存 / 崩溃恢复 / 快照 / TTL / CAS)。首份基线报告见 [`bench/reports/M1a-20261210-resp-baseline.md`](bench/reports/M1a-20261210-resp-baseline.md),首份对比(bbolt/Badger)见 [`bench/reports/M1a-20261210-engine-compare.md`](bench/reports/M1a-20261210-engine-compare.md),M1b 放大与停顿见 [`bench/reports/M1b-20261210-amplification.md`](bench/reports/M1b-20261210-amplification.md);Raft、分片与应用层仍为占位包,随里程碑补齐。
+> 当前状态:单机 LSM 引擎与 RESP 服务已落地(WAL / MemTable / SSTable / 分层 compaction / Bloom / 块缓存 / 崩溃恢复 / 快照 / TTL / CAS)。首份基线报告见 [`bench/reports/M1a-20261210-resp-baseline.md`](bench/reports/M1a-20261210-resp-baseline.md),首份对比(bbolt/Badger)见 [`bench/reports/M1a-20261210-engine-compare.md`](bench/reports/M1a-20261210-engine-compare.md),M1b 放大与停顿见 [`bench/reports/M1b-20261210-amplification.md`](bench/reports/M1b-20261210-amplification.md),M2 group commit 对比见 [`bench/reports/M2-20261213-group-commit.md`](bench/reports/M2-20261213-group-commit.md);Raft、分片与应用层仍为占位包,随里程碑补齐。
 
 ## 里程碑
 
@@ -102,29 +102,29 @@ docs/                 规划、技术文档与方向分析
 |---|---|---|
 | M1a | 最简 LSM + RESP + 首份压测报告 | 引擎 + RESP + loadgen + 基线/对比(bbolt/Badger)报告完成;Redis 对比待补 |
 | M1b | 完整 LSM(compaction/Bloom/块缓存) | 可观测性完成(读/写放大/停顿);group commit/并发调优待补 |
-| M2 | 并发优化 + GC 实验报告 | 计划中 |
+| M2 | 并发优化 + GC 实验报告 | group commit 完成(7.18×);对象池/GC/并发扩展待补 |
 | M2.5 | 业务应用模块(秒杀/排行榜/分布式锁) | 计划中 |
 | M3 | Raft 完整实现 + 故障注入 | 计划中 |
 | M4 | 分片 + TTL + K8s 部署 | 计划中 |
 
 ## 技术文档
 
-完整文档见 [`docs/规划/`](docs/规划/README.md):
+完整文档见 [`docs/项目方案/`](docs/项目方案/README.md):
 
 | 文档 | 内容 |
 |---|---|
-| [总览与索引](docs/规划/README.md) | 一页速览、八条核心技术决策、阅读路径 |
-| [01-项目定位与总体架构](docs/规划/01-项目定位与总体架构.md) | 定位边界、分层架构、请求链路、部署形态 |
-| [02-存储内核设计](docs/规划/02-存储内核设计.md) | LSM、WAL、SSTable、compaction、崩溃恢复、GC |
-| [03-分布式一致性设计](docs/规划/03-分布式一致性设计.md) | Raft、快照、成员变更、分片、故障注入 |
-| [04-应用层与部署设计](docs/规划/04-应用层与部署设计.md) | 秒杀/排行榜/锁、同步引擎、mini-DFS、K8s |
-| [05-技术选型与业界对标](docs/规划/05-技术选型与业界对标.md) | 选型论证、etcd/Badger/TiKV 对比、术语、设计决策 |
-| [06-量化验证与实验设计](docs/规划/06-量化验证与实验设计.md) | 压测/对比/故障注入/GC/应用实验 |
-| [07-实施计划与风险控制](docs/规划/07-实施计划与风险控制.md) | 阶段划分、里程碑依赖、风险对策、DoD |
-| [08-技术能力与项目落点](docs/规划/08-技术能力与项目落点.md) | 并发/锁/Go 调优/性能/存储/网络/分布式/高可用/扩展/业务/工程化 |
-| [09-前沿分布式研究方向](docs/规划/09-前沿分布式研究方向.md) | 向量检索存储、KV Cache、CXL、DST、共识、流式、持久化执行等前沿方向对比 |
+| [总览与索引](docs/项目方案/README.md) | 一页速览、八条核心技术决策、阅读路径 |
+| [01-项目定位与总体架构](docs/项目方案/01-项目定位与总体架构.md) | 定位边界、分层架构、请求链路、部署形态 |
+| [02-存储内核设计](docs/项目方案/02-存储内核设计.md) | LSM、WAL、SSTable、compaction、崩溃恢复、GC |
+| [03-分布式一致性设计](docs/项目方案/03-分布式一致性设计.md) | Raft、快照、成员变更、分片、故障注入 |
+| [04-应用层与部署设计](docs/项目方案/04-应用层与部署设计.md) | 秒杀/排行榜/锁、同步引擎、mini-DFS、K8s |
+| [05-技术选型与业界对标](docs/项目方案/05-技术选型与业界对标.md) | 选型论证、etcd/Badger/TiKV 对比、术语、设计决策 |
+| [06-量化验证与实验设计](docs/项目方案/06-量化验证与实验设计.md) | 压测/对比/故障注入/GC/应用实验 |
+| [07-实施计划与风险控制](docs/项目方案/07-实施计划与风险控制.md) | 阶段划分、里程碑依赖、风险对策、DoD |
+| [08-技术能力与项目落点](docs/项目方案/08-技术能力与项目落点.md) | 并发/锁/Go 调优/性能/存储/网络/分布式/高可用/扩展/业务/工程化 |
+| [09-前沿分布式研究方向](docs/项目方案/09-前沿分布式研究方向.md) | 向量检索存储、KV Cache、CXL、DST、共识、流式、持久化执行等前沿方向对比 |
 | [方向分析](docs/方向分析/README.md) | 十个候选方向的逐篇分析：崩溃语义可验证化、可验证删除、向量索引可靠性、故障爆炸半径、反事实崩溃分析、地理共识、CXL、Agent 记忆、Local-first、KV Cache |
-| [分布式项目类型分析](docs/关于分布式本身的项目类型分析/README.md) | 先把分布式拆成存储、计算、协调、消息、调度、同步等类型，再选项目与切口 |
+| [分布式项目类型分析](docs/方向分析/分布式技术应用场景/README.md) | 先把分布式拆成存储、计算、协调、消息、调度、同步等类型，再选项目与切口 |
 | [存储引擎技术路线](docs/技术文档/存储引擎/README.md) | 五条路线的原理、对比、选型与分布式接入 |
 | [分布式层技术选型](docs/技术文档/READEME.md) | 分片、路由、Raft、WAL、RESP KV API 的业界实现、取舍与 shalekv 落地方案 |
 
