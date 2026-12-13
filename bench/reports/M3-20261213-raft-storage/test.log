@@ -1,0 +1,14 @@
+=== RUN   TestStorageAppendReadRestart
+--- PASS: TestStorageAppendReadRestart (0.01s)
+=== RUN   TestStorageTruncateAndConflict
+--- PASS: TestStorageTruncateAndConflict (0.04s)
+=== RUN   TestStorageHardState
+--- PASS: TestStorageHardState (0.01s)
+=== RUN   TestStorageTornTail
+--- PASS: TestStorageTornTail (0.01s)
+=== RUN   TestStorageCorruptMiddle
+--- PASS: TestStorageCorruptMiddle (0.00s)
+=== RUN   TestStorageRejectInvalidAppend
+--- PASS: TestStorageRejectInvalidAppend (0.00s)
+PASS
+ok  	shalekv/internal/raft	1.428s
