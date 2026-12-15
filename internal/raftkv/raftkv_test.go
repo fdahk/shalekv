@@ -19,10 +19,12 @@ type testNode struct {
 }
 
 type testCluster struct {
-	t      *testing.T
-	nodes  []*testNode
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	t     *testing.T
+	nodes []*testNode
+	stop  chan struct{}
+	wg    sync.WaitGroup
+	// dropTo 由测试主 goroutine 与 pump goroutine 并发访问，必须加锁；
+	// 之前缺锁被 -race 抓到过，见 docs/开发记录/问题与踩坑记录.md F8。
 	dropMu sync.Mutex
 	dropTo map[uint64]bool
 }
